@@ -53,6 +53,27 @@ by_athlete = mod.parse_espn_injuries({"athletes": [
 check("forma per atleta: solo indisponibile", len(by_athlete) == 1
       and by_athlete[0]["matchName"] == "Moise Kean" and by_athlete[0]["status"] == "out")
 
+
+# Forma REALE endpoint ESPN: elemento-squadra {id, displayName, injuries:[{athlete,...}]}
+real = mod.parse_espn_injuries({"injuries": [{
+    "id": "114", "displayName": "Napoli",
+    "injuries": [{
+        "id": "555", "athlete": {"id": "999003", "displayName": "Alex Meret"},
+        "status": "Out", "type": {"name": "Shoulder", "abbreviation": "SHO"},
+        "details": {"side": "Left", "fantasyStatus": "Out",
+                    "returnDate": "2027-01-15T00:00Z"},
+        "shortComment": "Meret out",
+    }],
+}, {"id": "239", "displayName": "Torino", "injuries": []}]})
+check("forma reale ESPN: 1 giocatore non squadra", len(real) == 1
+      and real[0]["matchName"] == "Alex Meret" and real[0]["team"] == "Napoli"
+      and real[0]["teamId"] == "114" and real[0]["status"] == "out")
+check("forma reale ESPN: tipo leggibile", real and "Shoulder" in real[0]["reason"]
+      and "object" not in real[0]["reason"])
+check("vuoto ESPN riconosciuto", mod.espn_injuries_payload_recognized({"injuries": []}) is True)
+check("formato sconosciuto non riconosciuto",
+      mod.espn_injuries_payload_recognized({"foo": 1}) is False)
+
 check("payload vuoto -> lista vuota", mod.parse_espn_injuries({"injuries": []}) == [])
 check("payload strano -> lista vuota", mod.parse_espn_injuries({"foo": 1}) == [])
 

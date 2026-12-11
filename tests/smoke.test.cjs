@@ -82,6 +82,40 @@ const espnByTeam = app.parseEspnInjuries({ injuries: [{
 assert.equal(espnByTeam.length, 1);
 assert.equal(espnByTeam[0].matchName, "Ché Adams");
 
+
+// Forma REALE endpoint ESPN: {injuries:[{id:teamId, displayName:teamName,
+//   injuries:[{id, athlete:{id,displayName}, status, type:{name,abbreviation},
+//   details:{side,fantasyStatus,returnDate}, shortComment}]}]}
+const espnReal = app.parseEspnInjuries({ injuries: [{
+  id: "114", displayName: "Napoli",
+  injuries: [{
+    id: "555", athlete: { id: "999003", displayName: "Alex Meret", shortName: "A. Meret" },
+    status: "Out", date: "2026-12-01T00:00Z",
+    type: { name: "Shoulder", abbreviation: "SHO" },
+    details: { side: "Left", fantasyStatus: "Out", returnDate: "2027-01-15T00:00Z" },
+    shortComment: "Meret out",
+  }],
+}, {
+  id: "239", displayName: "Torino", injuries: [],
+}]});
+assert.equal(espnReal.length, 1, "forma reale ESPN: 1 giocatore, non la squadra");
+assert.equal(espnReal[0].matchName, "Alex Meret");
+assert.equal(espnReal[0].team, "Napoli");
+assert.equal(espnReal[0].teamId, "114");
+assert.equal(espnReal[0].status, "out");
+assert.match(espnReal[0].reason, /Shoulder/);
+assert.doesNotMatch(espnReal[0].reason, /object Object/);
+// Vuoto valido vs formato sconosciuto
+assert.equal(app.espnInjuriesPayloadRecognized({ injuries: [] }), true, "vuoto ESPN riconosciuto");
+assert.equal(app.espnInjuriesPayloadRecognized({ injuries: [{ id: "1", displayName: "X", injuries: [] }] }), true);
+assert.equal(app.espnInjuriesPayloadRecognized({ foo: 1 }), false, "formato sconosciuto non riconosciuto");
+assert.deepEqual(app.parseEspnInjuries({ injuries: [] }), []);
+// Contrasto scheda informativa (dark mode): testo esplicito su sfondo chiaro + override dark
+const stylesCss = fs.readFileSync(path.join(root, "styles.css"), "utf8");
+assert.match(stylesCss, /\.notice\{[^}]*color:#14231b/, "notice: colore testo esplicito");
+assert.match(stylesCss, /prefers-color-scheme:dark[\s\S]*\.notice\{background:#2a2113;color:#f5e9d0\}/, "notice dark mode leggibile");
+assert.match(stylesCss, /prefers-color-scheme:dark[\s\S]*\.success\{background:#123324;color:#d9f2e2\}/, "success dark mode leggibile");
+
 // Merge: lo snapshot curato ha precedenza (Meret resta con rientro 22ª curato),
 // ESPN aggiunge Adams che non era nello snapshot.
 const merged = app.mergeAvailability(availability, [...espnFlat, ...espnByTeam],
