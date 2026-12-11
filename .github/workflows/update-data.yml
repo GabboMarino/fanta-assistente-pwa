@@ -1,0 +1,64 @@
+# Aggiornamento automatico dei dati Fantacalcio PWA.
+#
+# Cosa fa: scarica catalogo/statistiche/classifica/calendario e infortuni ESPN,
+# valida i dati (non sovrascrive mai dati buoni con risposte vuote), esegue i
+# test e committa SOLO se i JSON cambiano davvero. Il commit fa ripubblicare
+# da solo GitHub Pages (o Netlify/Vercel se collegati a questo repository).
+#
+# Orari cron in UTC. In Italia: UTC+1 d'inverno (CET), UTC+2 d'estate (CEST).
+#   05:17 UTC = 06:17 CET / 07:17 CEST  -> aggiornamento quotidiano del mattino
+#   10:17 UTC = 11:17 CET / 12:17 CEST  -> solo ven/lun (giorni di giornata)
+#   16:17 UTC = 17:17 CET / 18:17 CEST  -> solo ven/lun, prima degli anticipi
+name: Aggiorna dati Fantacalcio
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+    - cron: "17 10,16 * * 5,6,0,1"
+  workflow_dispatch:
+
+# Serve per poter committare i JSON aggiornati nel repository.
+# Se il commit fallisce: Settings -> Actions -> General -> Workflow permissions
+# -> "Read and write permissions".
+permissions:
+  contents: write
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scarica il repository
+        uses: actions/checkout@v4
+
+      - name: Prepara Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Aggiorna catalogo e infortuni ESPN
+        run: python3 scripts/update-snapshot.py
+
+      - name: Test di controllo
+        run: |
+          node --check app.js
+          node --check sw.js
+          node tests/smoke.test.cjs
+          python3 -m py_compile scripts/update-snapshot.py
+          python3 tests/test_update_snapshot.py
+
+      - name: Committa solo se i dati sono cambiati
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/catalog-snapshot.json data/espn-injuries.json
+          if git diff --cached --quiet; then
+            echo "Nessun cambiamento nei dati: nessun commit, nessuna ripubblicazione."
+          else
+            git commit -m "Aggiornamento automatico dati ESPN ($(date -u +%Y-%m-%d))"
+            git push
+            echo "Dati aggiornati e committati: GitHub Pages/Netlify collegato si ripubblica da solo."
+          fi
