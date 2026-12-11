@@ -123,11 +123,13 @@ function parseEspnInjuries(payload) {
   const fromInjury = (base, injury) => {
     if (!injury || typeof injury !== "object") return;
     const details = injury.details || {};
+    const typeName = (value) => (value && typeof value === "object" ? value.name || value.abbreviation : value);
     push(espnInjuryEntry({
       ...base,
-      rawStatus: injury.status || base.rawStatus,
-      type: injury.type || details.type || injury.typeDetail || details.detail,
-      detail: details.detail && details.detail !== details.type ? details.detail : injury.detail,
+      rawStatus: injury.status || details.fantasyStatus || base.rawStatus,
+      type: typeName(injury.type) || typeName(details.type) || injury.typeDetail || details.detail,
+      detail: details.detail && details.detail !== typeName(details.type) ? details.detail
+        : injury.detail || details.side,
       returnDate: injury.returnDate || details.returnDate || base.returnDate,
       comment: injury.shortComment || base.comment,
     }));
@@ -148,6 +150,22 @@ function parseEspnInjuries(payload) {
         team: teamName, teamId, rawStatus: item.status, returnDate: item.returnDate,
         comment: item.shortComment,
       }, item.injury || { status: item.status });
+      continue;
+    }
+    // Forma reale dell'endpoint: elemento-squadra {id, displayName, injuries:[{athlete,...}]}
+    // Va riconosciuta PRIMA della forma per atleta, altrimenti la squadra
+    // viene scambiata per un giocatore.
+    if (Array.isArray(item.injuries) && item.displayName &&
+        item.injuries.some((sub) => sub && typeof sub === "object" && sub.athlete)) {
+      for (const sub of item.injuries) {
+        if (!sub || typeof sub !== "object" || !sub.athlete) continue;
+        fromInjury({
+          playerId: sub.athlete.id,
+          name: sub.athlete.displayName || sub.athlete.fullName,
+          team: item.displayName, teamId: item.id,
+          rawStatus: sub.status, returnDate: sub.returnDate, comment: sub.shortComment,
+        }, sub);
+      }
       continue;
     }
     // Forma per atleta: {id, displayName, team?, injuries:[...]}
@@ -185,6 +203,11 @@ function parseEspnInjuries(payload) {
     if (!previous || severity[entry.status] < severity[previous.status]) byKey.set(key, entry);
   }
   return [...byKey.values()];
+}
+function espnInjuriesPayloadRecognized(payload) {
+  // Risposta ESPN valida anche se vuota: lista alla radice oppure
+  // {injuries:[...]} / {athletes:[...]}. Diverso da formato sconosciuto.
+  return Array.isArray(payload) || Array.isArray(payload?.injuries) || Array.isArray(payload?.athletes);
 }
 function espnInjuriesFromCatalog(players) {
   // Fallback: le rose ESPN includono già injuries[] per atleta.
@@ -238,6 +261,7 @@ function mergeAvailability(curated, espnEntries, espnMeta = {}) {
     espnInjuriesCount: (espnEntries || []).length,
     espnInjuriesAdded: added.length,
     espnInjuriesError: espnMeta.error || null,
+    espnInjuriesNote: espnMeta.note || null,
     espnInjuriesOrigin: espnMeta.origin || null,
   };
 }
@@ -613,7 +637,16 @@ async function fetchEspnInjuries() {
   try {
     const payload = await fetchJson(ESPN_INJURIES, { cache: "no-cache" });
     const players = parseEspnInjuries(payload);
-    if (!players.length) throw new Error("endpoint ESPN injuries: nessun infortunato riconosciuto nella risposta");
+    if (!players.length && espnInjuriesPayloadRecognized(payload)) {
+      // ESPN ha risposto correttamente ma non segnala infortunati:
+      // non e' un errore di parsing, vale lo snapshot curato dichiarato.
+      const fetchedAt = new Date().toISOString();
+      state.lastInjuriesSuccessAt = fetchedAt;
+      state.lastInjuriesError = null;
+      return { players: [], fetchedAt, origin: "live ESPN dal telefono", error: null,
+        note: "ESPN non segnala infortunati in questo momento (0): uso lo snapshot curato qui sotto." };
+    }
+    if (!players.length) throw new Error("endpoint ESPN injuries: formato risposta non riconosciuto");
     const fetchedAt = new Date().toISOString();
     state.espnInjuriesCache = { fetchedAt, players };
     state.lastInjuriesSuccessAt = fetchedAt;
@@ -624,6 +657,11 @@ async function fetchEspnInjuries() {
     try {
       const published = await fetchJson("data/espn-injuries.json", { cache: "no-cache" });
       const players = Array.isArray(published?.players) ? published.players : [];
+      if (!players.length && (published?.fetchedAt || published?.generatedAt)) {
+        return { players: [], fetchedAt: published.fetchedAt || published.generatedAt,
+          origin: "file pubblicato aggiornato automaticamente (GitHub Actions)", error: null,
+          note: "ESPN non segnala infortunati in questo momento (0): uso lo snapshot curato qui sotto." };
+      }
       if (players.length) {
         return {
           players,
@@ -801,6 +839,7 @@ function dataStatusHtml() {
     Probabili/ballottaggi curati: snapshot ${escapeHtml(availability?.matchday || "?")}ª giornata del <strong>${fmtDate(availability?.snapshotAt)}</strong>${stale ? ` <span class="bad">— ATTENZIONE: snapshot vecchio, probabili e ballottaggi potrebbero non essere più validi.</span>` : ""}<br>
     Aggiornamento automatico: a ogni apertura e poi ogni 6 ore · Prossimo tentativo automatico: <strong>${state.nextRefreshAt ? fmtDate(state.nextRefreshAt) : "alla prossima apertura"}</strong>
     ${state.lastRefreshError ? `<br><span class="bad">Ultimo tentativo catalogo fallito (${fmtDate(state.lastRefreshAttempt)}): ${escapeHtml(state.lastRefreshError)}. Uso cache/snapshot se disponibile.</span>` : ""}
+    ${availability?.espnInjuriesNote ? `<br><span class="small">${escapeHtml(availability.espnInjuriesNote)}</span>` : ""}
     ${availability?.espnInjuriesError ? `<br><span class="warn">Infortuni ESPN: ${escapeHtml(availability.espnInjuriesError)}</span>` : ""}
     <br><span class="small">Fantamedia, valore, titolarità stimata e previsioni sono calcoli dell'app dalle statistiche ESPN, non dati ufficiali Fantacalcio.</span>
   </div>`;
@@ -1477,7 +1516,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     normalizeText, searchPlayers, computePlayer, enrichPlayers, bestLineup,
     analyzeTrade, auctionBudget, maxAuctionPrice, availabilityFor,
-    parseEspnInjuries, espnInjuriesFromCatalog, mergeAvailability,
+    parseEspnInjuries, espnInjuriesPayloadRecognized, espnInjuriesFromCatalog, mergeAvailability,
     isAvailabilityStale, AUTO_REFRESH_MS,
   };
 }
