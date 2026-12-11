@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b5d3b">
+  <meta name="description" content="Assistente Fantacalcio installabile: rosa personale, formazione, scambi, asta, mercato, infortunati e probabili formazioni Serie A.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Fantacalcio">
+  <title>Fantacalcio PWA</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <button id="menuBtn" class="icon-btn" type="button" aria-label="Apri menu" aria-controls="drawer" aria-expanded="false">☰</button>
+    <div class="title-wrap">
+      <strong id="sectionTitle">Home</strong>
+      <span id="seasonBadge">Serie A · Stagione 2026-27</span>
+    </div>
+    <button id="refreshBtn" class="small-btn" type="button">Aggiorna ora</button>
+  </header>
+  <div id="updateBanner" class="update-banner" role="status" hidden>
+    <span>Nuova versione disponibile. I tuoi dati e la rosa restano salvati.</span>
+    <button id="updateBtn" class="small-btn" type="button">Tocca per aggiornare</button>
+  </div>
+
+  <div id="scrim" class="scrim" hidden></div>
+  <aside id="drawer" class="drawer" aria-label="Menu principale" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <strong>Fantacalcio</strong>
+        <span>Assistente personale</span>
+      </div>
+      <button id="closeMenuBtn" class="icon-btn dark" type="button" aria-label="Chiudi menu">×</button>
+    </div>
+    <nav id="mainNav"></nav>
+    <div class="drawer-foot">
+      <p>I tuoi dati restano su questo telefono. Ogni amico avrà la propria rosa sul proprio dispositivo.</p>
+      <button id="installBtn" class="primary-btn" type="button" hidden>Installa app</button>
+    </div>
+  </aside>
+
+  <main id="app" class="app" tabindex="-1">
+    <section class="card">
+      <h1>Caricamento…</h1>
+      <p>Preparazione del catalogo Serie A e dei tuoi dati locali.</p>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="app.js" defer></script>
+</body>
+</html>

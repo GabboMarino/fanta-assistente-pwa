@@ -1,0 +1,1483 @@
+"use strict";
+/* Fantacalcio PWA — vanilla JS, dati utente in localStorage.
+   Catalogo: fetch live ESPN con fallback cache locale/snapshot incluso.
+   Fantamedia, valore, probabilità e previsioni sono stime trasparenti
+   dell'app calcolate dalle statistiche ESPN, non dati ufficiali Fantacalcio. */
+
+const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer/ita.1";
+const ESPN_STANDINGS = "https://site.api.espn.com/apis/v2/sports/soccer/ita.1/standings";
+const ESPN_INJURIES = `${ESPN_BASE}/injuries`;
+const STORAGE_KEY = "fantacalcio-pwa-v1";
+// Aggiornamento automatico: a ogni apertura e poi ogni 6 ore se l'app resta
+// aperta (o quando torna visibile/online dopo almeno 6 ore). È un intervallo
+// prudente: dati freschi senza martellare le fonti pubbliche.
+const AUTO_REFRESH_MS = 6 * 60 * 60 * 1000;
+const AVAILABILITY_STALE_MS = 5 * 24 * 60 * 60 * 1000;
+const ROLE_ORDER = ["P", "D", "C", "A"];
+const ROLE_LABEL = { P: "Portieri", D: "Difensori", C: "Centrocampisti", A: "Attaccanti" };
+const MODULES = [
+  { name: "4-3-3", D: 4, C: 3, A: 3 },
+  { name: "3-4-3", D: 3, C: 4, A: 3 },
+  { name: "4-4-2", D: 4, C: 4, A: 2 },
+  { name: "3-5-2", D: 3, C: 5, A: 2 },
+  { name: "5-3-2", D: 5, C: 3, A: 2 },
+  { name: "4-5-1", D: 4, C: 5, A: 1 },
+  { name: "5-4-1", D: 5, C: 4, A: 1 },
+];
+const DEFAULT_RULES = {
+  bonusGol: 3, bonusAssist: 1, malusAmmonizione: -0.5, malusEspulsione: -1,
+  bonusPortaInviolata: 1, malusGolSubito: -1, modificatoreDifesa: true,
+};
+const SECTIONS = [
+  { group: "Principale", id: "home", label: "Home" },
+  { group: "La mia squadra", id: "squad", label: "La mia squadra" },
+  { group: "La mia squadra", id: "lineup", label: "Crea formazione" },
+  { group: "Decisioni", id: "trade", label: "Analizza scambio" },
+  { group: "Decisioni", id: "auction", label: "Asta" },
+  { group: "Decisioni", id: "market", label: "Mercato e statistiche" },
+  { group: "Altro", id: "availability", label: "Infortunati e probabili" },
+  { group: "Altro", id: "transparency", label: "Trasparenza e fonti" },
+];
+
+function normalizeText(value) {
+  return String(value || "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+function clamp(value, min, max) { return Math.min(max, Math.max(min, value)); }
+function round(value, digits = 2) {
+  const factor = 10 ** digits;
+  return Math.round((Number(value) || 0) * factor) / factor;
+}
+function fmt(value, digits = 2) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "n.d.";
+  return Number(value).toLocaleString("it-IT", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+function fmtDate(value) {
+  if (!value) return "dato non disponibile";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString("it-IT", { dateStyle: "medium", timeStyle: "short" });
+}
+function searchPlayers(players, query, role = "") {
+  const tokens = normalizeText(query).split(" ").filter(Boolean);
+  return (players || []).filter((player) => {
+    if (role && (player.effectiveRole || player.role) !== role) return false;
+    if (!tokens.length) return true;
+    const haystack = normalizeText(`${player.name} ${player.team}`);
+    return tokens.every((token) => haystack.includes(token));
+  });
+}
+function availabilityFor(player, availability) {
+  if (!availability || !Array.isArray(availability.players)) return null;
+  const wanted = normalizeText(player.name);
+  return availability.players.find((entry) =>
+    (entry.playerId && String(entry.playerId) === String(player.id)) ||
+    (normalizeText(entry.matchName) === wanted &&
+      (!entry.team || normalizeText(entry.team) === normalizeText(player.team)))) || null;
+}
+/* ---- Infortuni ESPN: parsing difensivo + merge con lo snapshot curato ----
+   L'endpoint /injuries di ESPN non è un'API ufficiale documentata e il formato
+   può variare: accettiamo le forme note (lista per squadra con athletes[],
+   lista piatta con athlete/injury, lista per atleta con injuries[]) e
+   ignoriamo in sicurezza ciò che non riconosciamo. Lo snapshot curato
+   data/availability.json (probabili, dubbi, ballottaggi, rientri Fantacalcio)
+   ha sempre precedenza; ESPN aggiunge solo indisponibili non già presenti. */
+function espnInjuryStatus(rawStatus) {
+  const status = normalizeText(rawStatus);
+  if (!status || status === "active") return null;
+  if (/(out|injured reserve|ir|suspend|season)/.test(status)) return { status: "out", starterProb: 0 };
+  if (/doubt/.test(status)) return { status: "doubt", starterProb: 25 };
+  if (/(question|day to day|game time)/.test(status)) return { status: "doubt", starterProb: 50 };
+  if (/probable/.test(status)) return { status: "probable_starter", starterProb: 75 };
+  return { status: "doubt", starterProb: 50 };
+}
+function espnInjuryEntry({ playerId, name, team, teamId, rawStatus, type, detail, returnDate, comment }) {
+  const mapped = espnInjuryStatus(rawStatus);
+  if (!mapped || !name) return null;
+  const bits = [type, detail].filter(Boolean).join(" — ");
+  const reason = `Segnalato da ESPN${rawStatus ? ` (${rawStatus})` : ""}${bits ? `: ${bits}` : ""}` +
+    `${returnDate ? ` · rientro stimato ${fmtDate(returnDate)}` : ""}` +
+    `${comment ? ` · ${comment}` : ""}`;
+  return {
+    playerId: playerId ? String(playerId) : null,
+    matchName: name,
+    team: team || "",
+    teamId: teamId ? String(teamId) : null,
+    status: mapped.status,
+    starterProb: mapped.starterProb,
+    reason,
+    returnDate: returnDate || null,
+    sourceIds: ["espn-injuries"],
+    origin: "espn",
+  };
+}
+function parseEspnInjuries(payload) {
+  const entries = [];
+  const push = (entry) => { if (entry) entries.push(entry); };
+  const fromInjury = (base, injury) => {
+    if (!injury || typeof injury !== "object") return;
+    const details = injury.details || {};
+    push(espnInjuryEntry({
+      ...base,
+      rawStatus: injury.status || base.rawStatus,
+      type: injury.type || details.type || injury.typeDetail || details.detail,
+      detail: details.detail && details.detail !== details.type ? details.detail : injury.detail,
+      returnDate: injury.returnDate || details.returnDate || base.returnDate,
+      comment: injury.shortComment || base.comment,
+    }));
+  };
+  const roots = [];
+  if (Array.isArray(payload)) roots.push(...payload);
+  if (Array.isArray(payload?.injuries)) roots.push(...payload.injuries);
+  if (Array.isArray(payload?.athletes)) roots.push(...payload.athletes);
+  for (const item of roots) {
+    if (!item || typeof item !== "object") continue;
+    const team = item.team || {};
+    const teamName = team.displayName || team.name || item.teamName || "";
+    const teamId = team.id || item.teamId || null;
+    // Forma piatta: {team, athlete, status, injury:{type,location}, returnDate}
+    if (item.athlete && (item.status || item.injury)) {
+      fromInjury({
+        playerId: item.athlete.id, name: item.athlete.displayName || item.athlete.fullName,
+        team: teamName, teamId, rawStatus: item.status, returnDate: item.returnDate,
+        comment: item.shortComment,
+      }, item.injury || { status: item.status });
+      continue;
+    }
+    // Forma per atleta: {id, displayName, team?, injuries:[...]}
+    if (Array.isArray(item.injuries) && (item.displayName || item.fullName)) {
+      for (const injury of item.injuries) {
+        fromInjury({
+          playerId: item.id, name: item.displayName || item.fullName, team: teamName, teamId,
+        }, injury);
+      }
+      continue;
+    }
+    // Forma per squadra: {team, injuries:[{athlete, status, details...}]} o {team, athletes:[...]}
+    const nested = Array.isArray(item.injuries) ? item.injuries : Array.isArray(item.athletes) ? item.athletes : [];
+    for (const sub of nested) {
+      if (!sub || typeof sub !== "object") continue;
+      const athlete = sub.athlete || sub;
+      const base = {
+        playerId: athlete.id, name: athlete.displayName || athlete.fullName,
+        team: teamName || athlete.team?.displayName || "", teamId,
+        rawStatus: sub.status, returnDate: sub.returnDate, comment: sub.shortComment,
+      };
+      if (Array.isArray(sub.injuries) && sub.injuries.length) {
+        for (const injury of sub.injuries) fromInjury(base, injury);
+      } else {
+        fromInjury(base, sub.injury || sub);
+      }
+    }
+  }
+  // Deduplica per giocatore tenendo lo stato più grave (out prima dei dubbi).
+  const severity = { out: 0, doubt: 1, probable_bench: 2, ballottaggio: 3, probable_starter: 4 };
+  const byKey = new Map();
+  for (const entry of entries) {
+    const key = entry.playerId || `${normalizeText(entry.matchName)}|${normalizeText(entry.team)}`;
+    const previous = byKey.get(key);
+    if (!previous || severity[entry.status] < severity[previous.status]) byKey.set(key, entry);
+  }
+  return [...byKey.values()];
+}
+function espnInjuriesFromCatalog(players) {
+  // Fallback: le rose ESPN includono già injuries[] per atleta.
+  const entries = [];
+  for (const player of players || []) {
+    for (const injury of player.espnInjuries || []) {
+      const entry = espnInjuryEntry({
+        playerId: player.id, name: player.name, team: player.team, teamId: player.teamId,
+        rawStatus: injury?.status,
+        type: injury?.type || injury?.details?.type,
+        detail: injury?.details?.detail,
+        returnDate: injury?.returnDate || injury?.details?.returnDate,
+        comment: injury?.shortComment,
+      });
+      if (entry) entries.push(entry);
+    }
+  }
+  return parseEspnInjuries({ injuries: entries.map((entry) => ({
+    athlete: { id: entry.playerId, displayName: entry.matchName },
+    team: { id: entry.teamId, displayName: entry.team },
+    status: entry.status === "out" ? "Out" : entry.status === "doubt" ? "Questionable" : "Probable",
+    injury: { type: entry.reason },
+    returnDate: entry.returnDate,
+  })) });
+}
+function mergeAvailability(curated, espnEntries, espnMeta = {}) {
+  const base = curated && typeof curated === "object" ? curated : { players: [], sources: [] };
+  const curatedPlayers = (base.players || []).map((entry) => ({ origin: "curated", ...entry }));
+  const curatedKeys = new Set(curatedPlayers.map((entry) =>
+    `${normalizeText(entry.matchName)}|${normalizeText(entry.team || "")}`));
+  const curatedNames = new Set(curatedPlayers.map((entry) => normalizeText(entry.matchName)));
+  const added = (espnEntries || []).filter((entry) => {
+    const key = `${normalizeText(entry.matchName)}|${normalizeText(entry.team || "")}`;
+    // Lo snapshot curato ha precedenza: se il giocatore è già presente
+    // (stesso nome, con o senza squadra coincidente) non lo duplichiamo.
+    return !curatedKeys.has(key) && !curatedNames.has(normalizeText(entry.matchName));
+  });
+  const sources = [...(base.sources || [])];
+  if (!sources.some((source) => source.id === "espn-injuries")) {
+    sources.push({
+      id: "espn-injuries",
+      name: "ESPN — infortuni Serie A (endpoint injuries, aggiornamento automatico)",
+      url: ESPN_INJURIES,
+    });
+  }
+  return {
+    ...base,
+    players: [...curatedPlayers, ...added],
+    sources,
+    espnInjuriesAt: espnMeta.fetchedAt || null,
+    espnInjuriesCount: (espnEntries || []).length,
+    espnInjuriesAdded: added.length,
+    espnInjuriesError: espnMeta.error || null,
+    espnInjuriesOrigin: espnMeta.origin || null,
+  };
+}
+function isAvailabilityStale(availabilityData, now = new Date()) {
+  if (!availabilityData?.snapshotAt) return true;
+  const age = now.getTime() - new Date(availabilityData.snapshotAt).getTime();
+  return !Number.isFinite(age) || age > AVAILABILITY_STALE_MS;
+}
+function nextFixtureFor(player, fixtures, now = new Date()) {
+  return (fixtures || [])
+    .filter((fixture) => new Date(fixture.date) >= new Date(now.getTime() - 3 * 3600 * 1000))
+    .filter((fixture) => fixture.homeTeam === player.team || fixture.awayTeam === player.team)
+    .sort((a, b) => new Date(a.date) - new Date(b.date))[0] || null;
+}
+function computePlayer(player, context = {}) {
+  const rules = { ...DEFAULT_RULES, ...(context.rules || {}) };
+  const appearances = Number(player.appearances) || 0;
+  const goals = Number(player.goals) || 0;
+  const assists = Number(player.assists) || 0;
+  const yellow = Number(player.yellowCards) || 0;
+  const red = Number(player.redCards) || 0;
+  const ownGoals = Number(player.ownGoals) || 0;
+  const saves = Number(player.saves) || 0;
+  const conceded = Number(player.goalsConceded) || 0;
+  let fantamedia = null;
+  if (appearances > 0) {
+    let bonus = goals * rules.bonusGol + assists * rules.bonusAssist +
+      yellow * rules.malusAmmonizione + red * rules.malusEspulsione + ownGoals * -2;
+    if (player.role === "P") {
+      // Porta inviolata non è nel feed: stimata in modo prudente da gol subiti
+      // e parate. È dichiarata come stima in Trasparenza.
+      bonus += conceded * rules.malusGolSubito + saves * 0.04;
+    }
+    fantamedia = round(6 + bonus / appearances);
+  }
+  const availability = availabilityFor(player, context.availability);
+  const teamStanding = (context.standings || []).find((row) => row.team === player.team);
+  const played = Number(teamStanding?.played) || 14;
+  const startsApprox = Math.max(0, appearances - (Number(player.subIns) || 0));
+  // Stima trasparente: quota di partenze da titolare quando è stato impiegato,
+  // pesata per numero di presenze. Le probabili nello snapshot hanno precedenza.
+  const startRate = appearances ? startsApprox / appearances : 0;
+  const reliability = Math.min(1, appearances / 10);
+  let starterProb = appearances === 0
+    ? 5
+    : clamp(Math.round(100 * (0.25 + 0.65 * startRate) * (0.55 + 0.45 * reliability)), 5, 98);
+  void played;
+  if (availability && Number.isFinite(Number(availability.starterProb))) {
+    starterProb = Number(availability.starterProb);
+  }
+  const fixture = nextFixtureFor(player, context.fixtures, context.now || new Date());
+  const opponent = fixture ? (fixture.homeTeam === player.team ? fixture.awayTeam : fixture.homeTeam) : null;
+  const opponentRank = opponent ? (context.standings || []).find((row) => row.team === opponent)?.rank : null;
+  const difficultyFactor = opponentRank ? (opponentRank <= 5 ? 0.92 : opponentRank >= 16 ? 1.05 : 1) : 1;
+  const predictedNext = fantamedia === null || starterProb === 0
+    ? 0
+    : round(fantamedia * (0.55 + 0.45 * starterProb / 100) * difficultyFactor);
+  let value = 1;
+  if (fantamedia !== null) {
+    value = 5 + Math.max(0, fantamedia - 5.8) * 35 + Math.min(14, appearances);
+    if (player.age && player.age <= 24) value += 5;
+    if (player.age && player.age >= 32) value -= 4;
+    if (availability?.status === "out") value *= 0.35;
+    else if (availability?.status === "doubt") value *= 0.75;
+    else if (availability?.status === "probable_bench") value *= 0.65;
+    value = Math.max(1, Math.round(value));
+  }
+  const previous = context.previousValues?.[player.id];
+  const trendScore = previous && Number.isFinite(previous.value)
+    ? round(value - previous.value, 1)
+    : null;
+  return {
+    ...player,
+    fantamedia,
+    value,
+    starterProb,
+    predictedNext,
+    availability,
+    unavailable: availability?.status === "out",
+    nextFixture: fixture,
+    opponent,
+    opponentRank,
+    trendScore,
+    trendLabel: trendScore === null ? "Dato non disponibile" : trendScore >= 3 ? "In crescita" : trendScore <= -3 ? "In calo" : "Stabile",
+    score: predictedNext,
+  };
+}
+function enrichPlayers(players, context) {
+  return (players || []).map((player) => computePlayer(player, context));
+}
+function lineupForModule(squad, module) {
+  const available = squad.filter((player) => !player.unavailable && player.starterProb > 0);
+  const byRole = {};
+  for (const role of ROLE_ORDER) {
+    byRole[role] = available
+      .filter((player) => (player.effectiveRole || player.role) === role)
+      .sort((a, b) => b.score - a.score || b.value - a.value);
+  }
+  const needed = { P: 1, D: module.D, C: module.C, A: module.A };
+  const starters = [];
+  const missing = [];
+  for (const role of ROLE_ORDER) {
+    starters.push(...byRole[role].slice(0, needed[role]));
+    if (byRole[role].length < needed[role]) missing.push(`${ROLE_LABEL[role]}: ${byRole[role].length}/${needed[role]}`);
+  }
+  const starterIds = new Set(starters.map((player) => player.id));
+  const rest = available.filter((player) => !starterIds.has(player.id));
+  // Panchina protetta: portiere, coperture difensive affidabili, centrocampo, attacco.
+  // I dubbi restano dietro alle coperture più sicure dello stesso reparto.
+  const benchOrder = [];
+  const take = (role, count) => {
+    const candidates = rest
+      .filter((player) => (player.effectiveRole || player.role) === role && !benchOrder.includes(player))
+      .sort((a, b) => b.starterProb - a.starterProb || b.score - a.score);
+    benchOrder.push(...candidates.slice(0, count));
+  };
+  take("P", 1); take("D", 3); take("C", 1); take("A", 2);
+  if (benchOrder.length < 7) {
+    for (const player of rest.sort((a, b) => b.score - a.score)) {
+      if (benchOrder.length >= 7) break;
+      if (!benchOrder.includes(player)) benchOrder.push(player);
+    }
+  }
+  const total = round(starters.reduce((sum, player) => sum + player.predictedNext, 0));
+  const captain = [...starters].sort((a, b) => b.predictedNext - a.predictedNext || b.fantamedia - a.fantamedia)[0] || null;
+  return { module: module.name, starters, bench: benchOrder.slice(0, 7), captain, total, missing };
+}
+function bestLineup(squad) {
+  const options = MODULES.map((module) => lineupForModule(squad, module))
+    .sort((a, b) => (a.missing.length - b.missing.length) || b.total - a.total);
+  return { best: options[0], alternatives: options };
+}
+function tradeValue(player) {
+  const future = player.age ? clamp((30 - player.age) * 0.8, -6, 8) : 0;
+  const availabilityFactor = player.unavailable ? 0.35 : player.availability?.status === "doubt" ? 0.8 : 1;
+  return Math.max(1, Math.round((player.value + future) * availabilityFactor));
+}
+function analyzeTrade(give, get) {
+  const sum = (players, fn) => players.reduce((total, player) => total + fn(player), 0);
+  const giveValue = sum(give, tradeValue);
+  const getValue = sum(get, tradeValue);
+  const giveFm = give.length ? round(sum(give, (p) => p.fantamedia || 0) / give.length) : 0;
+  const getFm = get.length ? round(sum(get, (p) => p.fantamedia || 0) / get.length) : 0;
+  const ratio = giveValue ? getValue / giveValue : 1;
+  const score = clamp(Math.round(5 + (ratio - 1) * 7 + (getFm - giveFm) * 0.7), 1, 10);
+  const verdict = score >= 7 ? "ACCETTA" : score >= 5 ? "RILANCIA" : "RIFIUTA";
+  const reasons = [
+    `Valore stimato: dai ${giveValue}, ricevi ${getValue} (${getValue >= giveValue ? "+" : ""}${getValue - giveValue}).`,
+    `Fantamedia media stimata: dai ${fmt(giveFm)}, ricevi ${fmt(getFm)}.`,
+  ];
+  const unavailable = [...give, ...get].filter((player) => player.unavailable);
+  if (unavailable.length) reasons.push(`Attenzione disponibilità: ${unavailable.map((p) => p.name).join(", ")} risulta indisponibile nello snapshot infortunati.`);
+  const young = get.filter((player) => player.age && player.age <= 24);
+  if (young.length) reasons.push(`Valore futuro a tuo favore: ${young.map((p) => `${p.name} (${p.age} anni)`).join(", ")}.`);
+  if (verdict === "RILANCIA") reasons.push("Lo scambio è vicino all'equilibrio: chiedi un giocatore in più, crediti o un profilo con più titolarità.");
+  if (verdict === "RIFIUTA") reasons.push("Perdi valore e/o rendimento: senza una contropartita migliore non conviene.");
+  if (verdict === "ACCETTA") reasons.push("Guadagni valore complessivo senza sacrificare troppo rendimento immediato.");
+  return { score, verdict, giveValue, getValue, giveFm, getFm, reasons };
+}
+function auctionBudget(credits, squad) {
+  const targets = { P: 3, D: 8, C: 8, A: 6 };
+  const base = { P: 0.10, D: 0.25, C: 0.35, A: 0.30 };
+  const missing = {};
+  let missingTotal = 0;
+  for (const role of ROLE_ORDER) {
+    const owned = squad.filter((p) => (p.effectiveRole || p.role) === role).length;
+    missing[role] = Math.max(0, targets[role] - owned);
+    missingTotal += missing[role];
+  }
+  const weights = {};
+  let weightTotal = 0;
+  for (const role of ROLE_ORDER) {
+    weights[role] = missingTotal === 0 ? base[role] : base[role] * (0.35 + missing[role] / Math.max(1, targets[role]));
+    weightTotal += weights[role];
+  }
+  const result = {};
+  for (const role of ROLE_ORDER) {
+    result[role] = {
+      missing: missing[role],
+      budget: Math.max(0, Math.round(credits * weights[role] / weightTotal)),
+      percent: Math.round(weights[role] / weightTotal * 100),
+    };
+  }
+  return result;
+}
+function maxAuctionPrice(player, creditsLeft, creditsTotal) {
+  const scale = creditsTotal ? clamp(creditsTotal / 1000, 0.4, 2) : 1;
+  return Math.max(1, Math.min(Math.max(1, creditsLeft), Math.round(tradeValue(player) * scale)));
+}
+
+/* ---------------- Stato e dati ---------------- */
+const defaultState = () => ({
+  teamName: "La mia squadra",
+  creditsTotal: 1000,
+  rules: { ...DEFAULT_RULES },
+  squad: [], // {playerId, paid, roleOverride}
+  catalogCache: null,
+  previousValues: null,
+  lastRefreshAttempt: null,
+  lastRefreshError: null,
+  lastDataSuccessAt: null,
+  nextRefreshAt: null,
+  espnInjuriesCache: null, // {fetchedAt, players:[...]} ultimo elenco ESPN buono
+  lastInjuriesSuccessAt: null,
+  lastInjuriesError: null,
+});
+let state = defaultState();
+let catalog = { players: [], teams: [], standings: [], fixtures: [], season: null, fetchedAt: null, source: "non caricato", origin: null };
+let availability = null;
+let curatedAvailability = null;
+let refreshInFlight = null;
+let autoRefreshTimer = null;
+let currentSection = "home";
+let deferredInstallPrompt = null;
+const ui = {
+  squadSearch: "", squadRole: "",
+  tradeGive: [], tradeGet: [], tradeGiveSearch: "", tradeGetSearch: "", tradeResult: null,
+  auctionSearch: "", auctionTargetId: null, auctionOffer: 1, auctionMessage: "",
+  marketSearch: "", compareA: null, compareB: null,
+};
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) state = { ...defaultState(), ...JSON.parse(raw), rules: { ...DEFAULT_RULES, ...(JSON.parse(raw).rules || {}) } };
+  } catch (error) {
+    console.warn("Dati locali non leggibili", error);
+  }
+}
+function saveState() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+  catch (error) { toast("Impossibile salvare sul telefono: spazio locale non disponibile"); }
+}
+function context() {
+  return {
+    rules: state.rules,
+    availability,
+    standings: catalog.standings,
+    fixtures: catalog.fixtures,
+    previousValues: state.previousValues,
+  };
+}
+function enrichedCatalog() { return enrichPlayers(catalog.players, context()); }
+function playerById(id) { return enrichedCatalog().find((player) => String(player.id) === String(id)) || null; }
+function enrichedSquad() {
+  const all = enrichedCatalog();
+  return state.squad.map((entry) => {
+    const player = all.find((candidate) => String(candidate.id) === String(entry.playerId));
+    if (!player) return null;
+    return { ...player, paid: Number(entry.paid) || 0, roleOverride: entry.roleOverride || "", effectiveRole: entry.roleOverride || player.role };
+  }).filter(Boolean);
+}
+function creditsSpent() { return state.squad.reduce((sum, entry) => sum + (Number(entry.paid) || 0), 0); }
+function creditsLeft() { return state.creditsTotal - creditsSpent(); }
+
+async function fetchJson(url, { timeoutMs = 20000, cache = "default" } = {}) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: "application/json" },
+      cache,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status} da ${url}`);
+    return await response.json();
+  } catch (error) {
+    if (error?.name === "AbortError") throw new Error(`Timeout dopo ${Math.round(timeoutMs / 1000)}s da ${url}`);
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+function statMap(athlete) {
+  const out = {};
+  const categories = athlete?.statistics?.splits?.categories || [];
+  for (const category of categories) {
+    for (const stat of category.stats || []) out[stat.name] = stat.value || 0;
+  }
+  return out;
+}
+const KNOWN_TEAMS = [
+  { id: "103", name: "AC Milan", abbreviation: "MIL" }, { id: "104", name: "AS Roma", abbreviation: "ROMA" },
+  { id: "105", name: "Atalanta", abbreviation: "ATA" }, { id: "107", name: "Bologna", abbreviation: "BOL" },
+  { id: "2925", name: "Cagliari", abbreviation: "CAG" }, { id: "2572", name: "Como", abbreviation: "COMO" },
+  { id: "109", name: "Fiorentina", abbreviation: "FIO" }, { id: "4057", name: "Frosinone", abbreviation: "FRO" },
+  { id: "3263", name: "Genoa", abbreviation: "GEN" }, { id: "110", name: "Internazionale", abbreviation: "INT" },
+  { id: "111", name: "Juventus", abbreviation: "JUV" }, { id: "112", name: "Lazio", abbreviation: "LAZ" },
+  { id: "113", name: "Lecce", abbreviation: "LEC" }, { id: "4007", name: "Monza", abbreviation: "MON" },
+  { id: "114", name: "Napoli", abbreviation: "NAP" }, { id: "115", name: "Parma", abbreviation: "PAR" },
+  { id: "3997", name: "Sassuolo", abbreviation: "SAS" }, { id: "239", name: "Torino", abbreviation: "TOR" },
+  { id: "118", name: "Udinese", abbreviation: "UDI" }, { id: "17530", name: "Venezia", abbreviation: "VEN" },
+];
+async function fetchLiveCatalog() {
+  const roleMap = { G: "P", D: "D", M: "C", F: "A" };
+  // L'endpoint /teams può non esporre CORS nel browser: le rose ESPN invece sì.
+  // Proviamo ad aggiornare l'elenco squadre, ma non blocchiamo il catalogo se fallisce.
+  let teams = KNOWN_TEAMS;
+  try {
+    const teamsPayload = await fetchJson(`${ESPN_BASE}/teams?limit=100`);
+    const fetched = teamsPayload.sports[0].leagues[0].teams
+      .map(({ team }) => ({ id: String(team.id), name: team.displayName, abbreviation: team.abbreviation || "" }));
+    if (fetched.length >= 18) teams = fetched;
+  } catch (error) {
+    console.warn("Elenco squadre ESPN non leggibile dal browser, uso ID noti", error);
+  }
+  const teamEntries = teams.map((team) => ({ team: { id: team.id, displayName: team.name } }));
+  const rosterResults = await Promise.allSettled(teamEntries.map(({ team }) => fetchJson(`${ESPN_BASE}/teams/${team.id}/roster`)));
+  const players = [];
+  let season = null;
+  rosterResults.forEach((result, index) => {
+    if (result.status !== "fulfilled") return;
+    const team = teamEntries[index].team;
+    season = result.value.season || season;
+    for (const athlete of result.value.athletes || []) {
+      const stats = statMap(athlete);
+      players.push({
+        id: String(athlete.id), name: athlete.displayName || athlete.fullName,
+        team: team.displayName, teamId: String(team.id),
+        role: roleMap[athlete.position?.abbreviation] || "C",
+        age: athlete.age || null, jersey: athlete.jersey || "",
+        appearances: stats.appearances || 0, subIns: stats.subIns || 0,
+        goals: stats.totalGoals || 0, assists: stats.goalAssists || 0,
+        yellowCards: stats.yellowCards || 0, redCards: stats.redCards || 0,
+        ownGoals: stats.ownGoals || 0, saves: stats.saves || 0,
+        goalsConceded: stats.goalsConceded || 0,
+        espnInjuries: athlete.injuries || [],
+      });
+    }
+  });
+  if (!players.length) throw new Error("ESPN non ha restituito giocatori");
+  let standings = [];
+  try {
+    const payload = await fetchJson(ESPN_STANDINGS);
+    standings = (payload.children?.[0]?.standings?.entries || []).map((entry) => {
+      const stats = Object.fromEntries((entry.stats || []).map((stat) => [stat.name, stat.value]));
+      return { team: entry.team.displayName, teamId: String(entry.team.id), rank: stats.rank, points: stats.points, played: stats.gamesPlayed, goalDiff: stats.pointDifferential };
+    }).sort((a, b) => (a.rank || 99) - (b.rank || 99));
+  } catch (error) { console.warn("Classifica non disponibile", error); }
+  const fixtures = [];
+  const seen = new Set();
+  const now = new Date();
+  for (let offset = 0; offset < 3; offset++) {
+    const date = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+    const ym = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, "0")}`;
+    try {
+      const payload = await fetchJson(`${ESPN_BASE}/scoreboard?dates=${ym}`);
+      for (const event of payload.events || []) {
+        if (seen.has(event.id)) continue;
+        seen.add(event.id);
+        const competitors = event.competitions?.[0]?.competitors || [];
+        const home = competitors.find((c) => c.homeAway === "home") || {};
+        const away = competitors.find((c) => c.homeAway === "away") || {};
+        fixtures.push({
+          id: String(event.id), date: event.date,
+          homeTeam: home.team?.displayName || "", awayTeam: away.team?.displayName || "",
+          homeScore: home.score, awayScore: away.score,
+          status: event.status?.type?.description || "",
+        });
+      }
+    } catch (error) { console.warn(`Calendario ${ym} non disponibile`, error); }
+  }
+  fixtures.sort((a, b) => new Date(a.date) - new Date(b.date));
+  return {
+    players, teams, standings, fixtures, season,
+    fetchedAt: new Date().toISOString(),
+    source: "ESPN public API — Italian Serie A (ita.1), fetch live dal telefono",
+    sourceUrl: `${ESPN_BASE}/teams`,
+  };
+}
+async function fetchEspnInjuries() {
+  // 1) Endpoint ESPN diretto dal telefono (se CORS/formato lo permettono).
+  try {
+    const payload = await fetchJson(ESPN_INJURIES, { cache: "no-cache" });
+    const players = parseEspnInjuries(payload);
+    if (!players.length) throw new Error("endpoint ESPN injuries: nessun infortunato riconosciuto nella risposta");
+    const fetchedAt = new Date().toISOString();
+    state.espnInjuriesCache = { fetchedAt, players };
+    state.lastInjuriesSuccessAt = fetchedAt;
+    state.lastInjuriesError = null;
+    return { players, fetchedAt, origin: "live ESPN dal telefono", error: null };
+  } catch (liveError) {
+    // 2) File pubblicato e aggiornato da GitHub Actions (stesso dominio: niente CORS).
+    try {
+      const published = await fetchJson("data/espn-injuries.json", { cache: "no-cache" });
+      const players = Array.isArray(published?.players) ? published.players : [];
+      if (players.length) {
+        return {
+          players,
+          fetchedAt: published.fetchedAt || published.generatedAt || null,
+          origin: "file pubblicato aggiornato automaticamente (GitHub Actions)",
+          error: `Fetch diretta ESPN non riuscita: ${liveError.message}`,
+        };
+      }
+      throw new Error("file infortuni pubblicato vuoto o non ancora generato");
+    } catch (publishedError) {
+      // 3) Ultima cache buona sul telefono, dichiarata come tale.
+      if (state.espnInjuriesCache?.players?.length) {
+        return {
+          players: state.espnInjuriesCache.players,
+          fetchedAt: state.espnInjuriesCache.fetchedAt,
+          origin: "cache locale sul telefono (ultimi dati buoni)",
+          error: `ESPN non raggiungibile: ${liveError.message}; pubblicato: ${publishedError.message}`,
+        };
+      }
+      // 4) Infortuni già presenti nelle rose ESPN del catalogo.
+      const fromCatalog = espnInjuriesFromCatalog(catalog.players);
+      if (fromCatalog.length) {
+        return {
+          players: fromCatalog,
+          fetchedAt: catalog.fetchedAt,
+          origin: "rose ESPN del catalogo",
+          error: `Endpoint injuries non utilizzabile: ${liveError.message}`,
+        };
+      }
+      state.lastInjuriesError = `${liveError.message}; pubblicato: ${publishedError.message}`;
+      return { players: [], fetchedAt: null, origin: null, error: state.lastInjuriesError };
+    }
+  }
+}
+async function loadAvailability() {
+  try {
+    curatedAvailability = await fetchJson("data/availability.json", { cache: "no-cache" });
+  } catch (error) {
+    curatedAvailability = {
+      players: [], sources: [], snapshotAt: null,
+      note: `Snapshot curato infortunati/probabili non disponibile: ${error.message}`,
+    };
+  }
+  const espn = await fetchEspnInjuries();
+  if (espn.error && espn.origin) state.lastInjuriesError = espn.error;
+  availability = mergeAvailability(curatedAvailability, espn.players, espn);
+  saveState();
+  return availability;
+}
+async function loadCatalog({ forceLive = false } = {}) {
+  if (!forceLive && state.catalogCache?.players?.length) {
+    catalog = { ...state.catalogCache, origin: state.catalogCache.origin || "cache locale sul telefono" };
+    return catalog;
+  }
+  try {
+    const previous = catalog.players.length ? enrichedCatalog() : [];
+    const live = await fetchLiveCatalog();
+    if (live.players.length < 600 || (live.teams || []).length < 18) {
+      throw new Error(`risposta ESPN incompleta (${live.players.length} giocatori, ${(live.teams || []).length} squadre): mantengo i dati precedenti`);
+    }
+    // Non cancellare calendario/classifica buoni con risposte parziali vuote.
+    if (!live.fixtures?.length && catalog.fixtures?.length) live.fixtures = catalog.fixtures;
+    if (!live.standings?.length && catalog.standings?.length) live.standings = catalog.standings;
+    if (previous.length && catalog.fetchedAt && catalog.fetchedAt.slice(0, 10) !== live.fetchedAt.slice(0, 10)) {
+      state.previousValues = Object.fromEntries(previous.map((p) => [p.id, { value: p.value, fantamedia: p.fantamedia }]));
+    }
+    catalog = { ...live, origin: "live ESPN dal telefono" };
+    state.catalogCache = catalog;
+    state.lastRefreshError = null;
+    state.lastDataSuccessAt = live.fetchedAt;
+  } catch (error) {
+    state.lastRefreshError = error.message;
+    if (state.catalogCache?.players?.length) {
+      catalog = {
+        ...state.catalogCache,
+        origin: `cache locale sul telefono (dati del ${fmtDate(state.catalogCache.fetchedAt)})`,
+      };
+    } else {
+      try {
+        const snapshot = await fetchJson("data/catalog-snapshot.json", { cache: "no-cache" });
+        catalog = {
+          ...snapshot,
+          origin: "snapshot incluso nell'app (aggiornato automaticamente alla pubblicazione)",
+          source: `${snapshot.source} — snapshot incluso nell'app (fetch live fallita)`,
+        };
+        state.catalogCache = catalog;
+      } catch (snapshotError) {
+        catalog = { players: [], teams: [], standings: [], fixtures: [], season: null, fetchedAt: null, source: "dato non disponibile", origin: null };
+        state.lastRefreshError = `${error.message}; snapshot: ${snapshotError.message}`;
+      }
+    }
+  }
+  saveState();
+  return catalog;
+}
+async function refreshAllData({ manual = false } = {}) {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    state.lastRefreshAttempt = new Date().toISOString();
+    state.nextRefreshAt = new Date(Date.now() + AUTO_REFRESH_MS).toISOString();
+    saveState();
+    await loadCatalog({ forceLive: true });
+    await loadAvailability();
+    saveState();
+    if (typeof document !== "undefined" && document.getElementById("app")) render();
+    if (manual && typeof document !== "undefined") {
+      toast(state.lastRefreshError
+        ? "Aggiornamento live non riuscito: uso cache/snapshot, dettagli in Home"
+        : "Dati aggiornati automaticamente da ESPN");
+    }
+    return { catalog, availability };
+  })();
+  try { return await refreshInFlight; }
+  finally { refreshInFlight = null; }
+}
+function scheduleAutoRefresh() {
+  if (typeof window === "undefined") return;
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  autoRefreshTimer = setInterval(() => { refreshAllData(); }, AUTO_REFRESH_MS);
+  const maybeRefresh = () => {
+    const last = state.lastRefreshAttempt ? new Date(state.lastRefreshAttempt).getTime() : 0;
+    if (Date.now() - last >= AUTO_REFRESH_MS) refreshAllData();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") maybeRefresh();
+  });
+  window.addEventListener("online", maybeRefresh);
+}
+
+/* ---------------- UI helpers ---------------- */
+const $ = (selector, root = document) => root.querySelector(selector);
+function toast(message) {
+  const element = $("#toast");
+  if (!element) return;
+  element.textContent = message;
+  element.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { element.hidden = true; }, 3200);
+}
+function availabilityBadge(player) {
+  const entry = player.availability;
+  if (!entry) return "";
+  if (entry.status === "out") return `<span class="badge out">INDISPONIBILE</span>`;
+  if (entry.status === "doubt") return `<span class="badge doubt">IN DUBBIO ${player.starterProb}%</span>`;
+  if (entry.status === "ballottaggio") return `<span class="badge doubt">BALLOTTAGGIO ${player.starterProb}%</span>`;
+  if (entry.status === "probable_bench") return `<span class="badge doubt">PROBABILE PANCHINA ${player.starterProb}%</span>`;
+  if (entry.status === "probable_starter") return `<span class="badge ok">PROBABILE TITOLARE ${player.starterProb}%</span>`;
+  return "";
+}
+function playerCard(player, actionsHtml = "", extraHtml = "") {
+  const role = player.effectiveRole || player.role;
+  return `<article class="player">
+    <div class="player-left">
+      <span class="role ${role}" aria-label="Ruolo ${role}">${role}</span>
+      <div class="player-main">
+        <div class="player-name">${escapeHtml(player.name)} ${availabilityBadge(player)}</div>
+        <div class="player-meta">${escapeHtml(player.team)} · Fantamedia stimata ${fmt(player.fantamedia)} · Valore ${player.value} · Titolarità ${player.starterProb}%</div>
+        <div class="player-meta">Presenze ${player.appearances || 0} · Gol ${player.goals || 0} · Assist ${player.assists || 0}${player.opponent ? ` · Prossima: vs ${escapeHtml(player.opponent)}` : " · Prossima partita: dato non disponibile"}</div>
+        ${player.availability ? `<div class="small ${player.unavailable ? "bad" : "warn"}">${escapeHtml(player.availability.reason)}</div>` : ""}
+        ${extraHtml}
+      </div>
+    </div>
+    ${actionsHtml ? `<div class="player-actions">${actionsHtml}</div>` : ""}
+  </article>`;
+}
+function dataStatusHtml() {
+  const season = catalog.season?.displayName || "2026-27 Italian Serie A";
+  const stale = isAvailabilityStale(availability);
+  return `<div class="notice ${state.lastRefreshError ? "error" : "success"}">
+    <strong>Serie A · Stagione 2026-27</strong> (${escapeHtml(season)})<br>
+    Fonte catalogo: ${escapeHtml(catalog.source)}<br>
+    Origine dati mostrati: <strong>${escapeHtml(catalog.origin || "dato non disponibile")}</strong><br>
+    Ultimo aggiornamento catalogo riuscito: <strong>${fmtDate(catalog.fetchedAt)}</strong> · Giocatori: ${catalog.players.length} · Squadre: ${(catalog.teams || []).length} · Classifica: ${(catalog.standings || []).length} righe · Partite calendario: ${(catalog.fixtures || []).length}<br>
+    Infortuni ESPN: <strong>${availability?.espnInjuriesAt ? fmtDate(availability.espnInjuriesAt) : "dato non disponibile"}</strong>${availability?.espnInjuriesOrigin ? ` · ${escapeHtml(availability.espnInjuriesOrigin)}` : ""} · segnalati ${availability?.espnInjuriesCount ?? 0}, aggiunti allo snapshot curato ${availability?.espnInjuriesAdded ?? 0}<br>
+    Probabili/ballottaggi curati: snapshot ${escapeHtml(availability?.matchday || "?")}ª giornata del <strong>${fmtDate(availability?.snapshotAt)}</strong>${stale ? ` <span class="bad">— ATTENZIONE: snapshot vecchio, probabili e ballottaggi potrebbero non essere più validi.</span>` : ""}<br>
+    Aggiornamento automatico: a ogni apertura e poi ogni 6 ore · Prossimo tentativo automatico: <strong>${state.nextRefreshAt ? fmtDate(state.nextRefreshAt) : "alla prossima apertura"}</strong>
+    ${state.lastRefreshError ? `<br><span class="bad">Ultimo tentativo catalogo fallito (${fmtDate(state.lastRefreshAttempt)}): ${escapeHtml(state.lastRefreshError)}. Uso cache/snapshot se disponibile.</span>` : ""}
+    ${availability?.espnInjuriesError ? `<br><span class="warn">Infortuni ESPN: ${escapeHtml(availability.espnInjuriesError)}</span>` : ""}
+    <br><span class="small">Fantamedia, valore, titolarità stimata e previsioni sono calcoli dell'app dalle statistiche ESPN, non dati ufficiali Fantacalcio.</span>
+  </div>`;
+}
+function installHtml() {
+  return `<section class="card">
+    <h2>Installa l'app sul telefono</h2>
+    <p><strong>iPhone / iPad (Safari):</strong> tocca <strong>Condividi</strong> → <strong>Aggiungi a schermata Home</strong> → <strong>Aggiungi</strong>.</p>
+    <p><strong>Android / Chrome:</strong> tocca <strong>Installa app</strong> se compare, oppure menu ⋮ → <strong>Installa app</strong> / <strong>Aggiungi a schermata Home</strong>.</p>
+    <div class="actions"><button class="primary-btn" data-action="install" type="button">Installa app</button></div>
+    <p class="muted small">Ogni amico che apre lo stesso link avrà dati separati sul proprio telefono: rosa, crediti e regole sono salvati in locale, non su un server.</p>
+  </section>`;
+}
+function renderNav() {
+  let lastGroup = "";
+  $("#mainNav").innerHTML = SECTIONS.map((section) => {
+    const group = section.group !== lastGroup ? `<div class="nav-group">${section.group}</div>` : "";
+    lastGroup = section.group;
+    const active = section.id === currentSection;
+    return `${group}<button class="nav-item ${active ? "active" : ""}" data-section="${section.id}" type="button">
+      <span>${section.label}</span>${active ? '<span class="here">Sei qui</span>' : ""}
+    </button>`;
+  }).join("");
+  $("#sectionTitle").textContent = SECTIONS.find((s) => s.id === currentSection)?.label || "Fantacalcio";
+}
+function openMenu(open) {
+  $("#drawer").classList.toggle("open", open);
+  $("#drawer").setAttribute("aria-hidden", String(!open));
+  $("#menuBtn").setAttribute("aria-expanded", String(open));
+  $("#scrim").hidden = !open;
+}
+function go(section) {
+  currentSection = section;
+  openMenu(false);
+  render();
+  $("#app").focus({ preventScroll: true });
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function renderHome() {
+  const squad = enrichedSquad();
+  const unavailable = squad.filter((player) => player.unavailable);
+  const nextFixtures = catalog.fixtures.filter((f) => new Date(f.date) >= new Date(Date.now() - 3 * 3600 * 1000)).slice(0, 10);
+  return `
+    <section class="hero">
+      <h1>${escapeHtml(state.teamName)}</h1>
+      <p>Assistente Fantacalcio personale: formazione, scambi, asta e mercato, con la tua rosa salvata su questo telefono.</p>
+    </section>
+    ${dataStatusHtml()}
+    <section class="card">
+      <h2>La tua situazione</h2>
+      <div class="grid">
+        <div class="stat"><span class="muted">Giocatori in rosa</span><strong>${squad.length}</strong></div>
+        <div class="stat"><span class="muted">Crediti spesi</span><strong>${creditsSpent()}</strong></div>
+        <div class="stat"><span class="muted">Crediti rimasti</span><strong>${creditsLeft()}</strong><span class="muted">su ${state.creditsTotal}</span></div>
+        <div class="stat"><span class="muted">Indisponibili in rosa</span><strong>${unavailable.length}</strong></div>
+      </div>
+      ${unavailable.length ? `<div class="notice error"><strong>Da non schierare:</strong> ${unavailable.map((p) => escapeHtml(p.name)).join(", ")}.</div>` : ""}
+      ${squad.length === 0 ? `<div class="notice">La rosa è vuota. Inserisci i tuoi giocatori oppure carica la rosa di esempio modificabile.</div>
+      <div class="actions"><button class="primary-btn" data-action="load-example" type="button">Carica rosa di esempio</button>
+      <button class="secondary-btn" data-go="squad" type="button">Inserisci la mia rosa</button></div>` : ""}
+    </section>
+    <section class="card">
+      <h2>Accessi rapidi</h2>
+      <div class="quick">
+        <button data-go="lineup" type="button">Crea formazione<span>Modulo, titolari, panchina e capitano</span></button>
+        <button data-go="trade" type="button">Analizza scambio<span>Voto, verdetto e motivazione</span></button>
+        <button data-go="auction" type="button">Asta<span>Budget, prezzo massimo e offerte</span></button>
+        <button data-go="market" type="button">Mercato<span>Migliori acquisti e confronti</span></button>
+      </div>
+    </section>
+    ${installHtml()}
+    <section class="card">
+      <h2>Prossime partite</h2>
+      ${nextFixtures.length ? `<div class="table-wrap"><table><thead><tr><th>Data</th><th>Partita</th><th>Stato</th></tr></thead><tbody>
+        ${nextFixtures.map((f) => `<tr><td>${fmtDate(f.date)}</td><td>${escapeHtml(f.homeTeam)} – ${escapeHtml(f.awayTeam)}</td><td>${escapeHtml(f.status || "Programmata")}</td></tr>`).join("")}
+      </tbody></table></div>` : `<p class="warn">Calendario: dato non disponibile. Controlla la connessione e premi Aggiorna.</p>`}
+    </section>`;
+}
+function renderSquad() {
+  const squad = enrichedSquad();
+  const all = enrichedCatalog();
+  const ownedIds = new Set(state.squad.map((entry) => String(entry.playerId)));
+  const results = searchPlayers(all, ui.squadSearch, ui.squadRole)
+    .filter((player) => !ownedIds.has(String(player.id)))
+    .sort((a, b) => (b.fantamedia || 0) - (a.fantamedia || 0))
+    .slice(0, 30);
+  const grouped = ROLE_ORDER.map((role) => {
+    const players = squad.filter((p) => p.effectiveRole === role).sort((a, b) => (b.fantamedia || 0) - (a.fantamedia || 0));
+    return `<h3>${ROLE_LABEL[role]} (${players.length})</h3>` + (players.length ? players.map((player) => playerCard(player, `
+      <label class="small">Pagato <input class="paid-input" type="number" min="0" max="5000" value="${player.paid}" data-paid="${player.id}" aria-label="Crediti pagati per ${escapeHtml(player.name)}"></label>
+      <label class="small">Ruolo lega <select class="role-select" data-role-override="${player.id}" aria-label="Ruolo nella tua lega per ${escapeHtml(player.name)}">
+        <option value="" ${!player.roleOverride ? "selected" : ""}>${player.role} catalogo</option>
+        ${ROLE_ORDER.map((r) => `<option value="${r}" ${player.roleOverride === r ? "selected" : ""}>${r}</option>`).join("")}
+      </select></label>
+      <button class="mini danger" data-remove-squad="${player.id}" type="button">Rimuovi</button>`)).join("") : `<p class="muted">Nessun giocatore.</p>`);
+  }).join("");
+  const r = state.rules;
+  return `
+    <section class="card">
+      <h2>La mia squadra</h2>
+      ${dataStatusHtml()}
+      <div class="form-grid">
+        <div><label for="teamName">Nome squadra</label><input id="teamName" value="${escapeHtml(state.teamName)}" maxlength="40"></div>
+        <div><label for="creditsTotal">Crediti totali</label><input id="creditsTotal" type="number" min="0" max="10000" value="${state.creditsTotal}"></div>
+      </div>
+      <details>
+        <summary>Regole della mia lega</summary>
+        <div class="form-grid">
+          <div><label>Bonus gol</label><input id="rule-bonusGol" type="number" step="0.5" value="${r.bonusGol}"></div>
+          <div><label>Bonus assist</label><input id="rule-bonusAssist" type="number" step="0.5" value="${r.bonusAssist}"></div>
+          <div><label>Malus ammonizione</label><input id="rule-malusAmmonizione" type="number" step="0.5" value="${r.malusAmmonizione}"></div>
+          <div><label>Malus espulsione</label><input id="rule-malusEspulsione" type="number" step="0.5" value="${r.malusEspulsione}"></div>
+          <div><label>Bonus porta inviolata</label><input id="rule-bonusPortaInviolata" type="number" step="0.5" value="${r.bonusPortaInviolata}"></div>
+          <div><label>Malus gol subito</label><input id="rule-malusGolSubito" type="number" step="0.5" value="${r.malusGolSubito}"></div>
+        </div>
+        <label><input id="rule-modificatoreDifesa" type="checkbox" ${r.modificatoreDifesa ? "checked" : ""} style="width:auto"> Modificatore difesa attivo</label>
+        <p class="muted small">Le regole ricalcolano fantamedia stimata e formazione. Il modificatore è registrato e mostrato; il suo punteggio esatto dipende dalla tabella della tua lega, non inclusa nel feed ESPN.</p>
+      </details>
+      <div class="actions">
+        <button class="primary-btn" data-action="save-settings" type="button">Salva squadra e regole</button>
+        <button class="secondary-btn" data-action="load-example" type="button">Carica rosa di esempio</button>
+        <button class="secondary-btn" data-action="export-user" type="button">Esporta i miei dati JSON</button>
+        <label class="secondary-btn" style="margin:0">Importa JSON<input id="importFile" type="file" accept="application/json" hidden></label>
+        <button class="danger-btn" data-action="clear-squad" type="button">Svuota rosa</button>
+      </div>
+      <p><strong>${squad.length} giocatori</strong> · Spesi <strong>${creditsSpent()}</strong> · Rimasti <strong>${creditsLeft()}</strong> su ${state.creditsTotal}</p>
+      ${grouped}
+    </section>
+    <section class="card">
+      <h2>Aggiungi dal catalogo Serie A</h2>
+      <div class="form-grid">
+        <div><label for="squadSearch">Cerca nome o squadra (anche senza accenti)</label><input id="squadSearch" value="${escapeHtml(ui.squadSearch)}" placeholder="Es. Kone, Raimondo, Roma"></div>
+        <div><label for="squadRole">Ruolo</label><select id="squadRole">
+          <option value="">Tutti</option>${ROLE_ORDER.map((role) => `<option value="${role}" ${ui.squadRole === role ? "selected" : ""}>${role} — ${ROLE_LABEL[role]}</option>`).join("")}
+        </select></div>
+      </div>
+      ${catalog.players.length === 0 ? `<p class="bad">Catalogo: dato non disponibile. Premi Aggiorna quando hai connessione.</p>` : ""}
+      ${results.map((player) => playerCard(player, `
+        <label class="small">Pagato <input class="paid-input" id="paid-${player.id}" type="number" min="0" max="5000" value="1"></label>
+        <button class="mini primary" data-add-squad="${player.id}" type="button">Aggiungi</button>`)).join("") || `<p class="muted">Nessun giocatore trovato.</p>`}
+    </section>`;
+}
+function renderLineup() {
+  const squad = enrichedSquad();
+  if (!squad.length) {
+    return `<section class="card"><h2>Crea formazione</h2><p>La rosa è vuota: inserisci prima i tuoi giocatori.</p>
+      <div class="actions"><button class="primary-btn" data-go="squad" type="button">Vai alla mia squadra</button>
+      <button class="secondary-btn" data-action="load-example" type="button">Carica rosa di esempio</button></div></section>`;
+  }
+  const { best, alternatives } = bestLineup(squad);
+  const excluded = squad.filter((player) => player.unavailable);
+  const groupedStarters = ROLE_ORDER.map((role) => {
+    const players = best.starters.filter((p) => p.effectiveRole === role);
+    return `<h3>${ROLE_LABEL[role]}</h3>` + players.map((player) => playerCard(player, best.captain?.id === player.id ? `<span class="badge info">CAPITANO</span>` : "")).join("");
+  }).join("");
+  return `
+    <section class="card">
+      <h2>Crea formazione</h2>
+      ${dataStatusHtml()}
+      <div class="grid">
+        <div class="stat"><span class="muted">Modulo consigliato</span><strong>${best.module}</strong></div>
+        <div class="stat"><span class="muted">Rendimento atteso stimato</span><strong>${fmt(best.total, 1)}</strong></div>
+        <div class="stat"><span class="muted">Capitano</span><strong style="font-size:1.15rem">${best.captain ? escapeHtml(best.captain.name) : "n.d."}</strong></div>
+      </div>
+      ${best.missing.length ? `<div class="notice error"><strong>Rosa incompleta per questo modulo:</strong> ${best.missing.join("; ")}.</div>` : ""}
+      ${excluded.length ? `<div class="notice error"><strong>Esclusi perché indisponibili:</strong> ${excluded.map((p) => `${escapeHtml(p.name)} (${escapeHtml(p.availability.reason)})`).join("; ")}.</div>` : ""}
+      <p>Il calcolo esclude gli indisponibili, penalizza dubbi e ballottaggi con la loro probabilità di titolarità, considera fantamedia stimata, prossima avversaria e ruolo efficace nella tua lega. ${state.rules.modificatoreDifesa ? "Modificatore difesa segnalato attivo nelle tue regole: valuta la solidità dei difensori scelti." : "Modificatore difesa non attivo nelle tue regole."}</p>
+    </section>
+    <section class="pitch"><h2>Titolari ${best.module}</h2>${groupedStarters}</section>
+    <section class="card">
+      <h2>Panchina protetta (ordine consigliato)</h2>
+      ${best.bench.length ? best.bench.map((player, index) => playerCard(player, `<span class="badge info">${index + 1}ª riserva</span>`)).join("") : `<p class="muted">Nessuna riserva disponibile.</p>`}
+      <p class="muted small">Ordine costruito per coprire prima porta e difesa con i profili più sicuri, poi centrocampo e attacco. Adattalo agli slot panchina della tua lega.</p>
+    </section>
+    <section class="card">
+      <h2>Moduli alternativi</h2>
+      <div class="table-wrap"><table><thead><tr><th>Modulo</th><th>Rendimento atteso</th><th>Note</th></tr></thead><tbody>
+      ${alternatives.map((option) => `<tr><td><strong>${option.module}</strong></td><td>${fmt(option.total, 1)}</td><td>${option.missing.length ? `Incompleto: ${option.missing.join("; ")}` : "Completo"}</td></tr>`).join("")}
+      </tbody></table></div>
+    </section>`;
+}
+
+function chipsHtml(ids, side) {
+  if (!ids.length) return `<p class="muted">Nessun giocatore selezionato.</p>`;
+  return `<div class="chips">${ids.map((id) => {
+    const player = playerById(id);
+    return player ? `<span class="chip">${escapeHtml(player.name)} <button data-remove-trade="${side}:${id}" type="button" aria-label="Rimuovi ${escapeHtml(player.name)}">×</button></span>` : "";
+  }).join("")}</div>`;
+}
+function renderTrade() {
+  const squad = enrichedSquad();
+  const all = enrichedCatalog();
+  const giveResults = searchPlayers(squad, ui.tradeGiveSearch)
+    .filter((p) => !ui.tradeGive.includes(String(p.id))).slice(0, 20);
+  const ownedIds = new Set(state.squad.map((entry) => String(entry.playerId)));
+  const getResults = searchPlayers(all, ui.tradeGetSearch)
+    .filter((p) => !ui.tradeGet.includes(String(p.id)) && !ownedIds.has(String(p.id)))
+    .sort((a, b) => (b.fantamedia || 0) - (a.fantamedia || 0)).slice(0, 20);
+  const ready = ui.tradeGive.length > 0 && ui.tradeGet.length > 0;
+  const result = ui.tradeResult;
+  return `<section class="card">
+    <h2>Analizza scambio</h2>
+    <p>Seleziona uno o più giocatori per lato. La ricerca funziona anche senza accenti: “Kone” trova Koné.</p>
+    <div class="grid2">
+      <div>
+        <h3>DAI — dalla tua rosa</h3>
+        ${chipsHtml(ui.tradeGive, "give")}
+        <label for="tradeGiveSearch">Cerca nella tua rosa</label>
+        <input id="tradeGiveSearch" value="${escapeHtml(ui.tradeGiveSearch)}" placeholder="Nome del tuo giocatore">
+        ${squad.length ? giveResults.map((p) => playerCard(p, `<button class="mini primary" data-add-trade="give:${p.id}" type="button">Aggiungi</button>`)).join("") : `<p class="warn">Rosa vuota: inserisci prima i tuoi giocatori.</p>`}
+      </div>
+      <div>
+        <h3>RICEVI — dal catalogo Serie A</h3>
+        ${chipsHtml(ui.tradeGet, "get")}
+        <label for="tradeGetSearch">Cerca nome o squadra</label>
+        <input id="tradeGetSearch" value="${escapeHtml(ui.tradeGetSearch)}" placeholder="Es. Lautaro, Kone, Roma">
+        ${getResults.map((p) => playerCard(p, `<button class="mini primary" data-add-trade="get:${p.id}" type="button">Aggiungi</button>`)).join("") || `<p class="muted">Nessun giocatore trovato.</p>`}
+      </div>
+    </div>
+    <div class="actions">
+      <button class="primary-btn" data-action="analyze-trade" type="button" ${ready ? "" : "disabled"}>Analizza lo scambio</button>
+      <button class="secondary-btn" data-action="clear-trade" type="button">Svuota</button>
+    </div>
+    ${ready ? "" : `<p class="muted">Per analizzare serve almeno un giocatore DAI e uno RICEVI.</p>`}
+    ${result ? `<div class="notice ${result.verdict === "ACCETTA" ? "success" : result.verdict === "RIFIUTA" ? "error" : ""}">
+      <div class="score">Voto ${result.score}/10 — ${result.verdict}</div>
+      <p><strong>Dai:</strong> ${result.giveNames.join(", ")} → <strong>Ricevi:</strong> ${result.getNames.join(", ")}</p>
+      <ul>${result.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul>
+      <p class="small muted">Valutazione stimata da fantamedia, valore, età/valore futuro e disponibilità. Non è una garanzia di rendimento.</p>
+    </div>` : ""}
+  </section>`;
+}
+function renderAuction() {
+  const squad = enrichedSquad();
+  const credits = Math.max(0, creditsLeft());
+  const budget = auctionBudget(credits || state.creditsTotal, squad);
+  const all = enrichedCatalog();
+  const ownedIds = new Set(state.squad.map((entry) => String(entry.playerId)));
+  const results = searchPlayers(all, ui.auctionSearch)
+    .filter((p) => !ownedIds.has(String(p.id)))
+    .sort((a, b) => (b.fantamedia || 0) - (a.fantamedia || 0)).slice(0, 20);
+  const target = ui.auctionTargetId ? playerById(ui.auctionTargetId) : null;
+  const maxPrice = target ? maxAuctionPrice(target, credits || state.creditsTotal, state.creditsTotal) : null;
+  return `<section class="card">
+    <h2>Asta</h2>
+    <p>Crediti rimasti: <strong>${credits}</strong> su ${state.creditsTotal}. Budget consigliato per completare la rosa (obiettivo 3P, 8D, 8C, 6A):</p>
+    <div class="grid">
+      ${ROLE_ORDER.map((role) => `<div class="stat"><span class="muted">${ROLE_LABEL[role]}</span><strong>${budget[role].budget}</strong><span class="muted">${budget[role].percent}% · mancano ${budget[role].missing}</span>
+      <div class="progress"><div style="width:${budget[role].percent}%"></div></div></div>`).join("")}
+    </div>
+    <h3>Obiettivo d'asta</h3>
+    <label for="auctionSearch">Cerca un giocatore</label>
+    <input id="auctionSearch" value="${escapeHtml(ui.auctionSearch)}" placeholder="Nome o squadra">
+    ${results.map((p) => playerCard(p, `<button class="mini primary" data-auction-target="${p.id}" type="button">Scegli</button>`)).join("") || `<p class="muted">Nessun giocatore trovato.</p>`}
+    ${target ? `<div class="notice success">
+      <h3>${escapeHtml(target.name)} (${escapeHtml(target.team)})</h3>
+      <p>Prezzo massimo consigliato: <strong>${maxPrice} crediti</strong> · Valore stimato ${tradeValue(target)} · Fantamedia stimata ${fmt(target.fantamedia)} · Titolarità ${target.starterProb}%</p>
+      <label for="auctionOffer">Offerta attuale / tua offerta simulata</label>
+      <input id="auctionOffer" type="number" min="1" max="10000" value="${ui.auctionOffer}">
+      <div class="actions">
+        <button class="primary-btn" data-action="simulate-bid" type="button">Simula offerta</button>
+        <button class="secondary-btn" data-action="opponent-bid" type="button">Simula rilancio avversario</button>
+      </div>
+      ${ui.auctionMessage ? `<p><strong>${escapeHtml(ui.auctionMessage)}</strong></p>` : ""}
+    </div>` : `<p class="muted">Scegli un obiettivo per vedere prezzo massimo e simulare le offerte.</p>`}
+  </section>`;
+}
+function renderMarket() {
+  const squadIds = new Set(state.squad.map((entry) => String(entry.playerId)));
+  const all = enrichedCatalog().filter((player) => !squadIds.has(String(player.id)));
+  const bestBuys = [...all].filter((p) => !p.unavailable && p.appearances >= 3)
+    .sort((a, b) => (b.predictedNext + b.value / 25) - (a.predictedNext + a.value / 25)).slice(0, 15);
+  const rising = all.filter((p) => p.trendScore !== null).sort((a, b) => b.trendScore - a.trendScore).slice(0, 10);
+  const falling = all.filter((p) => p.trendScore !== null).sort((a, b) => a.trendScore - b.trendScore).slice(0, 10);
+  const searchResults = searchPlayers(enrichedCatalog(), ui.marketSearch)
+    .sort((a, b) => (b.fantamedia || 0) - (a.fantamedia || 0)).slice(0, 20);
+  const comparePlayers = [ui.compareA, ui.compareB].filter(Boolean).map(playerById).filter(Boolean);
+  return `<section class="card">
+    <h2>Mercato e statistiche</h2>
+    ${dataStatusHtml()}
+    <h3>Migliori acquisti stimati (fuori dalla tua rosa)</h3>
+    ${bestBuys.map((p) => playerCard(p)).join("") || `<p class="warn">Dato non disponibile: catalogo vuoto.</p>`}
+  </section>
+  <section class="card">
+    <h2>In crescita / in calo</h2>
+    ${rising.length ? `<div class="grid2"><div><h3>In crescita</h3>${rising.map((p) => playerCard(p, `<span class="badge ok">Trend ${p.trendScore > 0 ? "+" : ""}${p.trendScore}</span>`)).join("")}</div>
+    <div><h3>In calo</h3>${falling.map((p) => playerCard(p, `<span class="badge out">Trend ${p.trendScore}</span>`)).join("")}</div></div>`
+      : `<div class="notice">Trend: <strong>dato non disponibile</strong> finché l'app non ha almeno due snapshot del catalogo in giorni diversi. Aggiorna i dati nei prossimi giorni e il confronto verrà calcolato dalla variazione di valore stimato.</div>`}
+  </section>
+  <section class="card">
+    <h2>Confronta giocatori</h2>
+    <label for="marketSearch">Cerca e aggiungi al confronto (max 2)</label>
+    <input id="marketSearch" value="${escapeHtml(ui.marketSearch)}" placeholder="Nome o squadra">
+    ${searchResults.map((p) => playerCard(p, `<button class="mini primary" data-compare="${p.id}" type="button">Confronta</button>`)).join("")}
+    ${comparePlayers.length ? `<div class="actions"><button class="secondary-btn" data-action="clear-compare" type="button">Svuota confronto</button></div>
+    <div class="table-wrap"><table><thead><tr><th>Statistica</th>${comparePlayers.map((p) => `<th>${escapeHtml(p.name)}</th>`).join("")}</tr></thead><tbody>
+      ${[["Squadra", (p) => p.team], ["Ruolo catalogo", (p) => p.role], ["Età", (p) => p.age ?? "n.d."], ["Presenze", (p) => p.appearances], ["Gol", (p) => p.goals], ["Assist", (p) => p.assists], ["Ammonizioni", (p) => p.yellowCards], ["Fantamedia stimata", (p) => fmt(p.fantamedia)], ["Valore stimato", (p) => p.value], ["Titolarità", (p) => `${p.starterProb}%`], ["Prossima avversaria", (p) => p.opponent || "dato non disponibile"]].map(([label, fn]) => `<tr><td>${label}</td>${comparePlayers.map((p) => `<td>${escapeHtml(fn(p))}</td>`).join("")}</tr>`).join("")}
+    </tbody></table></div>` : ""}
+  </section>`;
+}
+function renderAvailability() {
+  const sources = availability?.sources || [];
+  const sourceById = Object.fromEntries(sources.map((source) => [source.id, source]));
+  const squadNames = new Set(enrichedSquad().map((p) => normalizeText(p.name)));
+  return `<section class="card">
+    <h2>Infortunati e probabili</h2>
+    <div class="notice">
+      <strong>Snapshot ${escapeHtml(availability?.matchday || "")}ª giornata · ${fmtDate(availability?.snapshotAt)}</strong><br>
+      ${escapeHtml(availability?.note || "Dato non disponibile")}
+    </div>
+    ${(availability?.players || []).map((entry) => {
+      const player = enrichedCatalog().find((p) => normalizeText(p.name) === normalizeText(entry.matchName));
+      const inSquad = squadNames.has(normalizeText(entry.matchName));
+      return `<article class="player"><div class="player-main">
+        <div class="player-name">${escapeHtml(entry.matchName)} <span class="muted">(${escapeHtml(entry.team)})</span>
+        ${entry.status === "out" ? `<span class="badge out">INDISPONIBILE</span>` : entry.status === "doubt" ? `<span class="badge doubt">IN DUBBIO ${entry.starterProb}%</span>` : `<span class="badge info">${escapeHtml(entry.status)} ${entry.starterProb}%</span>`}
+        ${inSquad ? `<span class="badge info">Nella tua rosa</span>` : ""}</div>
+        <p>${escapeHtml(entry.reason)}</p>
+        <p class="small muted">Fonti: ${(entry.sourceIds || []).map((id) => sourceById[id] ? `<a href="${escapeHtml(sourceById[id].url)}" target="_blank" rel="noopener">${escapeHtml(sourceById[id].name)}</a>` : escapeHtml(id)).join(" · ") || "dato non disponibile"}</p>
+        ${player ? `<p class="small muted">Fantamedia stimata ${fmt(player.fantamedia)} · Valore ${player.value}</p>` : ""}
+      </div></article>`;
+    }).join("") || `<p class="warn">Snapshot infortunati: dato non disponibile.</p>`}
+    <h3>Cosa si aggiorna da solo e cosa no</h3>
+    <p><strong>Automatico:</strong> catalogo, statistiche, classifica e calendario ESPN a ogni apertura e ogni 6 ore; infortuni dall'endpoint ESPN (direttamente dal telefono oppure dal file <code>data/espn-injuries.json</code> aggiornato da GitHub Actions alla pubblicazione). Gli indisponibili ESPN vengono aggiunti a questo elenco e esclusi dalla formazione.</p>
+    <p><strong>Semi-manuale:</strong> probabili formazioni, ballottaggi e rientri in ottica Fantacalcio non hanno una fonte API pubblica affidabile. Restano nello snapshot curato <code>data/availability.json</code>, che ha precedenza su ESPN dove è più specifico e va aggiornato a ogni giornata da chi mantiene l'app. ${isAvailabilityStale(availability) ? `<span class="bad">Questo snapshot è vecchio (oltre 5 giorni): trattalo come non affidabile finché non viene aggiornato.</span>` : ""}</p>
+    <p class="small muted">Ultimo aggiornamento infortuni ESPN: ${availability?.espnInjuriesAt ? fmtDate(availability.espnInjuriesAt) : "dato non disponibile"}${availability?.espnInjuriesOrigin ? ` · ${escapeHtml(availability.espnInjuriesOrigin)}` : ""}. Prossimo tentativo automatico: ${state.nextRefreshAt ? fmtDate(state.nextRefreshAt) : "alla prossima apertura"}.</p>
+  </section>`;
+}
+function renderTransparency() {
+  return `<section class="card">
+    <h2>Trasparenza e fonti</h2>
+    ${dataStatusHtml()}
+    <h3>Fonti</h3>
+    <ul>
+      <li><a href="${ESPN_BASE}/teams" target="_blank" rel="noopener">ESPN public API — squadre Serie A</a></li>
+      <li><a href="${ESPN_STANDINGS}" target="_blank" rel="noopener">ESPN public API — classifica Serie A</a></li>
+      <li><a href="${ESPN_BASE}/scoreboard" target="_blank" rel="noopener">ESPN public API — calendario/risultati</a></li>
+      <li><a href="${ESPN_INJURIES}" target="_blank" rel="noopener">ESPN public API — infortuni Serie A (aggiornamento automatico)</a></li>
+      ${(availability?.sources || []).map((source) => `<li><a href="${escapeHtml(source.url)}" target="_blank" rel="noopener">${escapeHtml(source.name)}</a></li>`).join("")}
+    </ul>
+    <p>Snapshot infortunati/probabili: <strong>${fmtDate(availability?.snapshotAt)}</strong>, ${escapeHtml(availability?.matchday || "")}ª giornata.</p>
+    <h3>Limiti noti</h3>
+    <ul>
+      <li>ESPN fornisce rose, statistiche, classifica e calendario, ma non quotazioni ufficiali Fantacalcio, voti ufficiali o probabili formazioni complete.</li>
+      <li>Fantamedia, valore, titolarità stimata, trend e previsioni sono calcoli trasparenti dell'app, non dati ufficiali e non garanzie.</li>
+      <li>La porta inviolata non è nel feed ESPN: per i portieri l'app usa una stima prudente da gol subiti e parate.</li>
+      <li>Gli infortuni ESPN si aggiornano automaticamente (endpoint diretto, file pubblicato da GitHub Actions o cache locale, in quest'ordine, con origine e orario dichiarati). Probabili formazioni e ballottaggi restano uno snapshot curato datato in <code>data/availability.json</code>, aggiornato dal manutentore a ogni giornata perché non esiste una fonte API pubblica affidabile.</li>
+      <li>L'app si aggiorna a ogni apertura e ogni 6 ore mentre resta aperta. Se sei offline o ESPN non risponde, usa gli ultimi dati buoni in cache e lo dichiara con data e ora.</li>
+      <li>Nessun account e nessun server: rosa, crediti e regole stanno in localStorage sul telefono di ciascun utente. Se cancella i dati del browser, deve reimportare il JSON esportato.</li>
+      <li>Se la fetch ESPN fallisce per rete/CORS, l'app mostra errore e orario del tentativo e usa cache locale o snapshot incluso, dichiarandolo.</li>
+    </ul>
+    <h3>Esportazioni</h3>
+    <div class="actions">
+      <button class="primary-btn" data-action="export-user" type="button">Esporta i miei dati JSON</button>
+      <button class="secondary-btn" data-action="export-catalog-json" type="button">Esporta catalogo JSON</button>
+      <button class="secondary-btn" data-action="export-catalog-csv" type="button">Esporta catalogo CSV</button>
+    </div>
+  </section>
+  ${installHtml()}`;
+}
+function render() {
+  renderNav();
+  const views = {
+    home: renderHome, squad: renderSquad, lineup: renderLineup, trade: renderTrade,
+    auction: renderAuction, market: renderMarket, availability: renderAvailability,
+    transparency: renderTransparency,
+  };
+  $("#app").innerHTML = (views[currentSection] || renderHome)();
+  bindDynamic();
+}
+
+function download(filename, content, type = "application/json") {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function exportUserData() {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    app: "Fantacalcio PWA",
+    teamName: state.teamName,
+    creditsTotal: state.creditsTotal,
+    creditsSpent: creditsSpent(),
+    creditsLeft: creditsLeft(),
+    rules: state.rules,
+    squad: enrichedSquad().map((player) => ({
+      playerId: player.id, name: player.name, team: player.team,
+      role: player.role, roleOverride: player.roleOverride || undefined, paid: player.paid,
+    })),
+  };
+  download("fantacalcio-miei-dati.json", JSON.stringify(payload, null, 2));
+  toast("Dati esportati");
+}
+async function loadExampleSquad() {
+  try {
+    const example = await fetchJson("data/example-squad.json");
+    const all = enrichedCatalog();
+    const squad = [];
+    const missing = [];
+    for (const entry of example.players) {
+      const player = all.find((candidate) =>
+        normalizeText(candidate.name) === normalizeText(entry.matchName) &&
+        normalizeText(candidate.team) === normalizeText(entry.team));
+      if (player) squad.push({ playerId: player.id, paid: entry.paid, roleOverride: entry.roleOverride || "" });
+      else missing.push(entry.matchName);
+    }
+    if (!squad.length) throw new Error("catalogo non caricato o giocatori di esempio non trovati");
+    state.teamName = example.teamName;
+    state.creditsTotal = example.creditsTotal;
+    state.rules = { ...DEFAULT_RULES, ...example.rules };
+    state.squad = squad;
+    saveState();
+    toast(`Rosa di esempio caricata: ${squad.length} giocatori${missing.length ? `, non trovati: ${missing.join(", ")}` : ""}`);
+    render();
+  } catch (error) {
+    toast(`Rosa di esempio non caricata: ${error.message}`);
+  }
+}
+async function importUserData(file) {
+  try {
+    const payload = JSON.parse(await file.text());
+    const all = enrichedCatalog();
+    const entries = payload.squad || payload.players || [];
+    const squad = [];
+    const missing = [];
+    for (const entry of entries) {
+      const player = all.find((candidate) => String(candidate.id) === String(entry.playerId)) ||
+        all.find((candidate) => normalizeText(candidate.name) === normalizeText(entry.name || entry.matchName) &&
+          (!entry.team || normalizeText(candidate.team) === normalizeText(entry.team)));
+      if (player) squad.push({ playerId: player.id, paid: Number(entry.paid) || 0, roleOverride: entry.roleOverride || "" });
+      else missing.push(entry.name || entry.matchName || entry.playerId);
+    }
+    if (!squad.length) throw new Error("nessun giocatore riconosciuto nel file");
+    state.teamName = payload.teamName || state.teamName;
+    state.creditsTotal = Number(payload.creditsTotal) || state.creditsTotal;
+    state.rules = { ...DEFAULT_RULES, ...(payload.rules || {}) };
+    state.squad = squad;
+    saveState();
+    toast(`Importati ${squad.length} giocatori${missing.length ? `, non trovati: ${missing.join(", ")}` : ""}`);
+    render();
+  } catch (error) {
+    toast(`Importazione fallita: ${error.message}`);
+  }
+}
+function bindDynamic() {
+  document.querySelectorAll("[data-go]").forEach((button) => {
+    button.addEventListener("click", () => go(button.dataset.go));
+  });
+  const bindSearch = (id, key) => {
+    const input = document.getElementById(id);
+    if (!input) return;
+    input.addEventListener("input", () => {
+      ui[key] = input.value;
+      const position = input.selectionStart;
+      render();
+      const next = document.getElementById(id);
+      if (next) { next.focus(); next.setSelectionRange(position, position); }
+    });
+  };
+  bindSearch("squadSearch", "squadSearch");
+  bindSearch("tradeGiveSearch", "tradeGiveSearch");
+  bindSearch("tradeGetSearch", "tradeGetSearch");
+  bindSearch("auctionSearch", "auctionSearch");
+  bindSearch("marketSearch", "marketSearch");
+  const squadRole = $("#squadRole");
+  if (squadRole) squadRole.addEventListener("change", () => { ui.squadRole = squadRole.value; render(); });
+
+  document.querySelectorAll("[data-add-squad]").forEach((button) => button.addEventListener("click", () => {
+    const id = button.dataset.addSquad;
+    const paid = Number(document.getElementById(`paid-${id}`)?.value) || 0;
+    if (!state.squad.some((entry) => String(entry.playerId) === String(id))) {
+      state.squad.push({ playerId: id, paid, roleOverride: "" });
+      saveState();
+      toast("Giocatore aggiunto alla rosa");
+      render();
+    }
+  }));
+  document.querySelectorAll("[data-remove-squad]").forEach((button) => button.addEventListener("click", () => {
+    state.squad = state.squad.filter((entry) => String(entry.playerId) !== String(button.dataset.removeSquad));
+    saveState(); render();
+  }));
+  document.querySelectorAll("[data-paid]").forEach((input) => input.addEventListener("change", () => {
+    const entry = state.squad.find((item) => String(item.playerId) === String(input.dataset.paid));
+    if (entry) { entry.paid = Number(input.value) || 0; saveState(); render(); }
+  }));
+  document.querySelectorAll("[data-role-override]").forEach((select) => select.addEventListener("change", () => {
+    const entry = state.squad.find((item) => String(item.playerId) === String(select.dataset.roleOverride));
+    if (entry) { entry.roleOverride = select.value; saveState(); toast("Ruolo nella tua lega aggiornato"); render(); }
+  }));
+  document.querySelectorAll("[data-add-trade]").forEach((button) => button.addEventListener("click", () => {
+    const [side, id] = button.dataset.addTrade.split(":");
+    const list = side === "give" ? ui.tradeGive : ui.tradeGet;
+    if (!list.includes(id)) list.push(id);
+    ui.tradeResult = null;
+    render();
+  }));
+  document.querySelectorAll("[data-remove-trade]").forEach((button) => button.addEventListener("click", () => {
+    const [side, id] = button.dataset.removeTrade.split(":");
+    if (side === "give") ui.tradeGive = ui.tradeGive.filter((item) => item !== id);
+    else ui.tradeGet = ui.tradeGet.filter((item) => item !== id);
+    ui.tradeResult = null;
+    render();
+  }));
+  document.querySelectorAll("[data-auction-target]").forEach((button) => button.addEventListener("click", () => {
+    ui.auctionTargetId = button.dataset.auctionTarget;
+    const target = playerById(ui.auctionTargetId);
+    ui.auctionOffer = target ? Math.max(1, Math.round(maxAuctionPrice(target, Math.max(1, creditsLeft()), state.creditsTotal) * 0.7)) : 1;
+    ui.auctionMessage = "";
+    render();
+  }));
+  document.querySelectorAll("[data-compare]").forEach((button) => button.addEventListener("click", () => {
+    const id = button.dataset.compare;
+    if (!ui.compareA) ui.compareA = id;
+    else if (!ui.compareB && ui.compareA !== id) ui.compareB = id;
+    else { ui.compareA = id; ui.compareB = null; }
+    render();
+  }));
+  const importFile = $("#importFile");
+  if (importFile) importFile.addEventListener("change", () => {
+    if (importFile.files[0]) importUserData(importFile.files[0]);
+  });
+  document.querySelectorAll("[data-action]").forEach((button) => button.addEventListener("click", async () => {
+    const action = button.dataset.action;
+    if (action === "load-example") await loadExampleSquad();
+    if (action === "export-user") exportUserData();
+    if (action === "clear-squad" && confirm("Svuotare la rosa salvata su questo telefono?")) {
+      state.squad = []; saveState(); render();
+    }
+    if (action === "save-settings") {
+      state.teamName = $("#teamName").value.trim() || "La mia squadra";
+      state.creditsTotal = Number($("#creditsTotal").value) || 0;
+      for (const key of ["bonusGol", "bonusAssist", "malusAmmonizione", "malusEspulsione", "bonusPortaInviolata", "malusGolSubito"]) {
+        const input = document.getElementById(`rule-${key}`);
+        if (input) state.rules[key] = Number(input.value) || 0;
+      }
+      const modifier = document.getElementById("rule-modificatoreDifesa");
+      if (modifier) state.rules.modificatoreDifesa = modifier.checked;
+      saveState(); toast("Squadra e regole salvate"); render();
+    }
+    if (action === "analyze-trade") {
+      const give = ui.tradeGive.map(playerById).filter(Boolean);
+      const get = ui.tradeGet.map(playerById).filter(Boolean);
+      ui.tradeResult = { ...analyzeTrade(give, get), giveNames: give.map((p) => p.name), getNames: get.map((p) => p.name) };
+      render();
+    }
+    if (action === "clear-trade") { ui.tradeGive = []; ui.tradeGet = []; ui.tradeResult = null; render(); }
+    if (action === "clear-compare") { ui.compareA = null; ui.compareB = null; render(); }
+    if (action === "simulate-bid" || action === "opponent-bid") {
+      const target = playerById(ui.auctionTargetId);
+      if (!target) return;
+      let offer = Number(document.getElementById("auctionOffer")?.value) || ui.auctionOffer || 1;
+      if (action === "opponent-bid") offer += offer < 50 ? 1 : 5;
+      ui.auctionOffer = offer;
+      const maxPrice = maxAuctionPrice(target, Math.max(1, creditsLeft()), state.creditsTotal);
+      const winProb = clamp(Math.round(100 / (1 + Math.exp(-(offer - maxPrice * 0.82) / Math.max(3, maxPrice * 0.12)))), 3, 97);
+      ui.auctionMessage = offer > creditsLeft()
+        ? `Fermati: ${offer} supera i crediti rimasti (${creditsLeft()}).`
+        : offer >= maxPrice
+          ? `Fermati o rilancia solo se è il tuo obiettivo principale: sei al prezzo massimo consigliato (${maxPrice}). Probabilità stimata di aggiudicazione ${winProb}%.`
+          : offer >= maxPrice * 0.8
+            ? `Cautela: sei vicino al massimo consigliato (${maxPrice}). Probabilità stimata ${winProb}%.`
+            : `Puoi rilanciare: margine fino a ${maxPrice} crediti. Probabilità stimata a ${offer}: ${winProb}%.`;
+      render();
+    }
+    if (action === "export-catalog-json") {
+      download("fantacalcio-catalogo.json", JSON.stringify({ exportedAt: new Date().toISOString(), catalog, availability }, null, 2));
+    }
+    if (action === "export-catalog-csv") {
+      const rows = [["id", "nome", "squadra", "ruolo", "eta", "presenze", "gol", "assist", "ammonizioni", "espulsioni", "fantamedia_stimata", "valore_stimato", "titolarita", "indisponibile"]];
+      for (const p of enrichedCatalog()) rows.push([p.id, p.name, p.team, p.role, p.age || "", p.appearances, p.goals, p.assists, p.yellowCards, p.redCards, p.fantamedia ?? "", p.value, p.starterProb, p.unavailable ? "si" : "no"]);
+      const csv = rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(";")).join("\n");
+      download("fantacalcio-catalogo.csv", csv, "text/csv;charset=utf-8");
+    }
+    if (action === "install") {
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+      } else {
+        toast("Usa Condividi → Aggiungi a schermata Home su iPhone, o menu Chrome → Installa app su Android");
+      }
+    }
+  }));
+}
+let waitingServiceWorker = null;
+let reloadingForUpdate = false;
+function showUpdateBanner(worker) {
+  waitingServiceWorker = worker;
+  const banner = document.getElementById("updateBanner");
+  if (banner) banner.hidden = false;
+}
+async function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  try {
+    const registration = await navigator.serviceWorker.register("sw.js");
+    if (registration.waiting && navigator.serviceWorker.controller) showUpdateBanner(registration.waiting);
+    registration.addEventListener("updatefound", () => {
+      const installing = registration.installing;
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed" && navigator.serviceWorker.controller) {
+          showUpdateBanner(registration.waiting || installing);
+        }
+      });
+    });
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloadingForUpdate) return;
+      reloadingForUpdate = true;
+      window.location.reload();
+    });
+    // Controlla una nuova versione dell'app a ogni apertura e ogni 6 ore.
+    registration.update().catch(() => {});
+    setInterval(() => registration.update().catch(() => {}), AUTO_REFRESH_MS);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") registration.update().catch(() => {});
+    });
+  } catch (error) {
+    console.warn("Service worker non registrato", error);
+  }
+}
+async function init() {
+  loadState();
+  renderNav();
+  $("#menuBtn").addEventListener("click", () => openMenu(true));
+  $("#closeMenuBtn").addEventListener("click", () => openMenu(false));
+  $("#scrim").addEventListener("click", () => openMenu(false));
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") openMenu(false); });
+  $("#mainNav").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-section]");
+    if (button) go(button.dataset.section);
+  });
+  $("#refreshBtn").addEventListener("click", async () => {
+    toast("Aggiornamento dati in corso…");
+    await refreshAllData({ manual: true });
+  });
+  const updateBtn = document.getElementById("updateBtn");
+  if (updateBtn) updateBtn.addEventListener("click", () => {
+    // I dati utente stanno in localStorage e non vengono toccati dall'aggiornamento.
+    if (waitingServiceWorker) waitingServiceWorker.postMessage({ type: "SKIP_WAITING" });
+    else window.location.reload();
+  });
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    deferredInstallPrompt = event;
+    const button = $("#installBtn");
+    if (button) button.hidden = false;
+  });
+  $("#installBtn").addEventListener("click", async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    $("#installBtn").hidden = true;
+  });
+  // Mostra subito cache/snapshot se disponibili, poi aggiorna da solo in background.
+  await loadCatalog();
+  await loadAvailability();
+  render();
+  scheduleAutoRefresh();
+  registerServiceWorker();
+  refreshAllData();
+}
+if (typeof document !== "undefined") {
+  document.addEventListener("DOMContentLoaded", init);
+}
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    normalizeText, searchPlayers, computePlayer, enrichPlayers, bestLineup,
+    analyzeTrade, auctionBudget, maxAuctionPrice, availabilityFor,
+    parseEspnInjuries, espnInjuriesFromCatalog, mergeAvailability,
+    isAvailabilityStale, AUTO_REFRESH_MS,
+  };
+}
