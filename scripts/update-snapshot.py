@@ -254,6 +254,13 @@ def make_entry(player_id, name, team, team_id, raw_status, type_, detail, return
     }
 
 
+def espn_injuries_payload_recognized(payload):
+    """Risposta ESPN valida anche se vuota (lista, o injuries/athletes lista)."""
+    return isinstance(payload, list) or (
+        isinstance(payload, dict)
+        and (isinstance(payload.get("injuries"), list) or isinstance(payload.get("athletes"), list)))
+
+
 def parse_espn_injuries(payload):
     """Parsing difensivo delle forme note dell'endpoint ESPN /injuries."""
     entries = []
@@ -262,11 +269,14 @@ def parse_espn_injuries(payload):
         if not isinstance(injury, dict):
             return
         details = injury.get("details") or {}
+        def type_name(value):
+            return (value.get("name") or value.get("abbreviation")) if isinstance(value, dict) else value
         entry = make_entry(
             base.get("playerId"), base.get("name"), base.get("team"), base.get("teamId"),
-            injury.get("status") or base.get("rawStatus"),
-            injury.get("type") or details.get("type") or injury.get("typeDetail"),
-            details.get("detail") if details.get("detail") != details.get("type") else injury.get("detail"),
+            injury.get("status") or details.get("fantasyStatus") or base.get("rawStatus"),
+            type_name(injury.get("type")) or type_name(details.get("type")) or injury.get("typeDetail"),
+            details.get("detail") if details.get("detail") != type_name(details.get("type"))
+            else injury.get("detail") or details.get("side"),
             injury.get("returnDate") or details.get("returnDate") or base.get("returnDate"),
             injury.get("shortComment") or base.get("comment"),
         )
@@ -296,6 +306,22 @@ def parse_espn_injuries(payload):
                 "rawStatus": item.get("status"), "returnDate": item.get("returnDate"),
                 "comment": item.get("shortComment"),
             }, item.get("injury") or {"status": item.get("status")})
+            continue
+        # Forma reale endpoint: elemento-squadra {id, displayName, injuries:[{athlete,...}]}
+        # prima della forma per atleta, altrimenti la squadra diventa un "giocatore".
+        if isinstance(item.get("injuries"), list) and item.get("displayName") and \
+                any(isinstance(sub, dict) and sub.get("athlete") for sub in item["injuries"]):
+            for sub in item["injuries"]:
+                if not isinstance(sub, dict) or not isinstance(sub.get("athlete"), dict):
+                    continue
+                athlete = sub["athlete"]
+                from_injury({
+                    "playerId": athlete.get("id"),
+                    "name": athlete.get("displayName") or athlete.get("fullName"),
+                    "team": item["displayName"], "teamId": item.get("id"),
+                    "rawStatus": sub.get("status"), "returnDate": sub.get("returnDate"),
+                    "comment": sub.get("shortComment"),
+                }, sub)
             continue
         if isinstance(item.get("injuries"), list) and (item.get("displayName") or item.get("fullName")):
             for injury in item["injuries"]:
@@ -359,7 +385,22 @@ def update_injuries():
         if previous.get("players"):
             print("::warning::Endpoint ESPN injuries vuoto/non riconosciuto: mantengo l'ultimo elenco buono pubblicato")
             return True  # dati buoni preservati: non è un fallimento da bloccare
-        print("::warning::Endpoint ESPN injuries vuoto/non riconosciuto e nessun elenco precedente")
+        if espn_injuries_payload_recognized(payload):
+            # ESPN ha risposto bene ma segnala 0 infortunati: pubblica un file
+            # vuoto con timestamp, cosi' l'app lo dichiara senza sembrare un errore.
+            document = {
+                "source": "ESPN public API — infortuni Serie A (endpoint injuries)",
+                "sourceUrl": INJURIES_URL,
+                "fetchedAt": now_iso(),
+                "generatedAt": now_iso(),
+                "note": "ESPN non segnala infortunati in questo momento (0). "
+                        "L'app usa lo snapshot curato data/availability.json.",
+                "players": [],
+            }
+            write_if_changed(path, document)
+            print("Infortuni ESPN: 0 giocatori segnalati (risposta valida vuota, file aggiornato)")
+            return True
+        print("::warning::Endpoint ESPN injuries formato non riconosciuto e nessun elenco precedente")
         return False
     document = {
         "source": "ESPN public API — infortuni Serie A (endpoint injuries)",
