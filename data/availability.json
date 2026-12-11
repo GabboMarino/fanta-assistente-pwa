@@ -1,0 +1,166 @@
+{
+  "matchday": 15,
+  "note": "Snapshot verificato l'11 dicembre 2026 per la 15ª giornata. Non è un feed automatico: va aggiornato a ogni giornata modificando questo unico file. Le percentuali sono stime dalle probabili formazioni citate, non certezze.",
+  "players": [
+    {
+      "matchName": "Alessandro Bastoni",
+      "reason": "Infortunato, rientro previsto alla 16ª giornata",
+      "sourceIds": [
+        "dazn",
+        "tuttofantacalcio"
+      ],
+      "starterProb": 0,
+      "status": "out",
+      "team": "Internazionale"
+    },
+    {
+      "matchName": "Vasilije Adzic",
+      "reason": "Infortunato, stagione finita segnalata dalle fonti",
+      "sourceIds": [
+        "dazn"
+      ],
+      "starterProb": 0,
+      "status": "out",
+      "team": "Sassuolo"
+    },
+    {
+      "matchName": "Samuel Chukwueze",
+      "reason": "Infortunato, rientro previsto alla 24ª giornata",
+      "sourceIds": [
+        "dazn"
+      ],
+      "starterProb": 0,
+      "status": "out",
+      "team": "AC Milan"
+    },
+    {
+      "matchName": "Alex Meret",
+      "reason": "Infortunato, rientro previsto alla 22ª giornata",
+      "sourceIds": [
+        "dazn"
+      ],
+      "starterProb": 0,
+      "status": "out",
+      "team": "Napoli"
+    },
+    {
+      "matchName": "Moise Kean",
+      "reason": "Problema alla tibia, indisponibile per la 15ª giornata",
+      "sourceIds": [
+        "dazn",
+        "tuttofantacalcio"
+      ],
+      "starterProb": 0,
+      "status": "out",
+      "team": "Como"
+    },
+    {
+      "matchName": "Tiago Gabriel",
+      "reason": "In dubbio con fonti discordanti: Fantasmart lo elenca fuori, bet365 News lo mette in dubbio ma nell'undici probabile Lecce-Sassuolo. Non usarlo come prima copertura difensiva.",
+      "sourceIds": [
+        "fantasmart",
+        "bet365"
+      ],
+      "starterProb": 40,
+      "status": "doubt",
+      "team": "Lecce"
+    },
+    {
+      "matchName": "Manu Koné",
+      "reason": "Non al 100% per Lazio-Roma secondo le ultime formazioni",
+      "sourceIds": [
+        "calciodangolo"
+      ],
+      "starterProb": 76,
+      "status": "doubt",
+      "team": "AS Roma"
+    },
+    {
+      "matchName": "Mërgim Vojvoda",
+      "reason": "Probabile titolare in Udinese-Frosinone",
+      "sourceIds": [
+        "calciodangolo",
+        "sosfanta"
+      ],
+      "starterProb": 68,
+      "status": "probable_starter",
+      "team": "Udinese"
+    },
+    {
+      "matchName": "Ilario Monterisi",
+      "reason": "Avanti nelle probabili ma non sicuro in Udinese-Frosinone",
+      "sourceIds": [
+        "calciodangolo",
+        "sosfanta"
+      ],
+      "starterProb": 70,
+      "status": "ballottaggio",
+      "team": "Frosinone"
+    },
+    {
+      "matchName": "Antonio Raimondo",
+      "reason": "Probabile panchina: le probabili danno Bobcek titolare nel Frosinone",
+      "sourceIds": [
+        "sosfanta",
+        "calciodangolo"
+      ],
+      "starterProb": 22,
+      "status": "probable_bench",
+      "team": "Frosinone"
+    },
+    {
+      "matchName": "Danilho Doekhi",
+      "reason": "Ballottaggio in difesa per Lazio-Roma",
+      "sourceIds": [
+        "calciodangolo"
+      ],
+      "starterProb": 50,
+      "status": "ballottaggio",
+      "team": "Lazio"
+    },
+    {
+      "matchName": "Beto",
+      "team": "Fiorentina",
+      "status": "probable_bench",
+      "starterProb": 18,
+      "reason": "Probabile panchina a Parma secondo le probabili della 15ª giornata",
+      "sourceIds": [
+        "calciodangolo"
+      ]
+    }
+  ],
+  "season": "2026-27",
+  "snapshotAt": "2026-12-11T13:33:00+01:00",
+  "sources": [
+    {
+      "id": "dazn",
+      "name": "DAZN — Indisponibili Serie A 15ª giornata",
+      "url": "https://www.dazn.com/it-IT/news/calcio/indisponibili-serie-a-infortunati-e-squalificati-per-la-15ª-giornata/19j7shj9y8mp91sbcie8kqil7r"
+    },
+    {
+      "id": "tuttofantacalcio",
+      "name": "TuttoFantacalcio — Infortunati e squalificati 15ª giornata (agg. 11 dicembre 00:05)",
+      "url": "https://www.tuttofantacalcio.it/infortunati-squalificati-serie-a/fantacalcio-infortunati-squalificati-15a-giornata-33835"
+    },
+    {
+      "id": "fantasmart",
+      "name": "Fantasmart — Probabili formazioni giornata 15 Serie A",
+      "url": "https://fantasmart.it/news/probabili-formazioni-giornata-15-serie-a"
+    },
+    {
+      "id": "bet365",
+      "name": "bet365 News — Lecce-Sassuolo probabili formazioni",
+      "url": "https://news.bet365.it/it-it/article/cp-lecce-sassuolo-data-orario-probabili-formazioni-statistiche-precedenti-fantacalcio-dove-vederla-tv-streaming-infortunati-squalificati-arbitro/2026121011123375683"
+    },
+    {
+      "id": "calciodangolo",
+      "name": "Calcio d'Angolo — Ultime formazioni 15ª giornata",
+      "url": "https://calciodangolo.com/consigli-fantacalcio-ultime-formazioni-15-giornata-thuram-ekkelenkamp/"
+    },
+    {
+      "id": "sosfanta",
+      "name": "SOS Fanta — Udinese-Frosinone probabili formazioni",
+      "url": "https://www.sosfanta.com/news/udinese-frosinone-probabili-formazioni-fantacalcio/amp/"
+    }
+  ]
+}
