@@ -6,7 +6,7 @@
    - La nuova versione NON si attiva da sola a sorpresa: l'app mostra
      "Nuova versione disponibile, tocca per aggiornare" e solo al tocco
      invia SKIP_WAITING. Rosa e dati utente in localStorage non sono toccati. */
-const VERSION = "v4";
+const VERSION = "v5";
 const STATIC_CACHE = `fantacalcio-static-${VERSION}`;
 const RUNTIME_CACHE = `fantacalcio-runtime-${VERSION}`;
 const APP_SHELL = [
@@ -102,4 +102,17 @@ self.addEventListener("fetch", (event) => {
   }
   // JS/CSS/icone e altri asset statici.
   event.respondWith(staleWhileRevalidate(request));
+});
+
+// Tocco sulla notifica evento rosa: riporta l'app in primo piano.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ("focus" in client) return client.focus();
+      }
+      return self.clients.openWindow("./");
+    })
+  );
 });

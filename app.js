@@ -44,6 +44,7 @@ const SECTIONS = [
   { group: "Principale", id: "home", label: "Home" },
   { group: "La mia squadra", id: "squad", label: "La mia squadra" },
   { group: "La mia squadra", id: "lineup", label: "Crea formazione" },
+  { group: "La mia squadra", id: "notifications", label: "Notifiche rosa" },
   { group: "Decisioni", id: "trade", label: "Analizza scambio" },
   { group: "Decisioni", id: "auction", label: "Asta" },
   { group: "Decisioni", id: "market", label: "Mercato e statistiche" },
@@ -483,6 +484,168 @@ function maxAuctionPrice(player, creditsLeft, creditsTotal) {
   return Math.max(1, Math.min(Math.max(1, creditsLeft), Math.round(tradeValue(player) * scale)));
 }
 
+
+/* ---- Notifiche eventi rosa: funzioni pure (testate) ----
+   Fonte: ESPN scoreboard/summary (keyEvents/details). Formato verificato
+   dal vivo il 2026-12-14 su Napoli-Milan: keyEvents[].participants[0] è
+   marcatore/ammonito, participants[1] è l'assistman sul gol; la sostituzione
+   per infortunio ha testo "...replaces X because of an injury" con
+   participants[1] = giocatore uscito. Parser difensivo anche sulla forma
+   competitions[].details[] (athletesInvolved + flag yellowCard/redCard). */
+const EVENT_TYPES = ["goal", "assist", "yellow", "red", "injury"];
+const EVENT_LABEL = {
+  goal: "Gol", assist: "Assist", yellow: "Cartellino giallo",
+  red: "Cartellino rosso", injury: "Infortunio / indisponibilità",
+};
+const DEFAULT_NOTIFICATION_PREFS = { goal: true, assist: true, yellow: true, red: true, injury: true };
+const EVENT_POLL_MS = 60 * 1000;
+function normalizeNotificationPrefs(prefs) {
+  const out = { ...DEFAULT_NOTIFICATION_PREFS };
+  for (const type of EVENT_TYPES) if (prefs && prefs[type] === false) out[type] = false;
+  return out;
+}
+function defaultNotificationsState() {
+  return {
+    prefs: { ...DEFAULT_NOTIFICATION_PREFS },
+    seenKeys: [], history: [], baselineDone: false,
+    injuryBaseline: null, lastCheckAt: null, lastError: null,
+  };
+}
+function normalizeNotificationsState(raw) {
+  const base = defaultNotificationsState();
+  if (!raw || typeof raw !== "object") return base;
+  return {
+    prefs: normalizeNotificationPrefs(raw.prefs),
+    seenKeys: Array.isArray(raw.seenKeys) ? raw.seenKeys.slice(-500) : [],
+    history: Array.isArray(raw.history) ? raw.history.slice(0, 50) : [],
+    baselineDone: raw.baselineDone === true,
+    injuryBaseline: raw.injuryBaseline && typeof raw.injuryBaseline === "object" ? raw.injuryBaseline : null,
+    lastCheckAt: raw.lastCheckAt || null,
+    lastError: raw.lastError || null,
+  };
+}
+function eventAthlete(participant) {
+  const athlete = participant?.athlete || participant || {};
+  return {
+    id: athlete.id ? String(athlete.id) : null,
+    name: athlete.displayName || athlete.fullName || athlete.shortName || "",
+  };
+}
+function makeSquadEvent({ matchId, matchLabel, type, player, minute, text }) {
+  if (!type || (!player.id && !player.name)) return null;
+  return {
+    key: `${matchId || "?"}:${type}:${player.id || normalizeText(player.name)}:${minute || ""}`,
+    type, playerId: player.id, playerName: player.name,
+    minute: minute || "", matchId: matchId ? String(matchId) : null,
+    matchLabel: matchLabel || "", text: text || "",
+  };
+}
+function parseEspnMatchEvents(payload, meta = {}) {
+  const events = [];
+  const push = (event) => { if (event) events.push(event); };
+  const matchId = meta.matchId || payload?.header?.id || payload?.id || null;
+  const matchLabel = meta.matchLabel || "";
+  // Forma summary: keyEvents[]
+  for (const item of payload?.keyEvents || []) {
+    const typeText = normalizeText(item?.type?.text || item?.type?.type || "");
+    const minute = item?.clock?.displayValue || "";
+    const participants = (item?.participants || []).map(eventAthlete);
+    const text = item?.text || "";
+    if (item?.scoringPlay && !/own goal|autogol/.test(typeText) && participants[0]) {
+      push(makeSquadEvent({ matchId, matchLabel, type: "goal", player: participants[0], minute, text }));
+      if (participants[1] && /assisted by/i.test(text)) {
+        push(makeSquadEvent({ matchId, matchLabel, type: "assist", player: participants[1], minute, text }));
+      }
+    } else if (/yellow card/.test(typeText) && participants[0]) {
+      push(makeSquadEvent({ matchId, matchLabel, type: "yellow", player: participants[0], minute, text }));
+    } else if (/red card/.test(typeText) && participants[0]) {
+      push(makeSquadEvent({ matchId, matchLabel, type: "red", player: participants[0], minute, text }));
+    } else if (/substitution/.test(typeText) && /because of an injury/i.test(text) && participants[1]) {
+      push(makeSquadEvent({ matchId, matchLabel, type: "injury", player: participants[1], minute, text }));
+    } else if (/delay/.test(typeText) && /injury/i.test(text)) {
+      const found = text.match(/injury\s+(.+?)\s*\(/i);
+      if (found) push(makeSquadEvent({ matchId, matchLabel, type: "injury",
+        player: { id: null, name: found[1].trim() }, minute, text }));
+    }
+  }
+  // Forma scoreboard: competitions[].details[] (niente assist in questa forma)
+  const competitions = payload?.competitions || payload?.header?.competitions || [];
+  for (const competition of competitions) {
+    for (const detail of competition?.details || []) {
+      const minute = detail?.clock?.displayValue || "";
+      const athletes = (detail?.athletesInvolved || []).map(eventAthlete);
+      if (!athletes[0]) continue;
+      if (detail.scoringPlay && !detail.ownGoal) {
+        push(makeSquadEvent({ matchId, matchLabel, type: "goal", player: athletes[0], minute, text: detail.type?.text || "" }));
+      } else if (detail.yellowCard) {
+        push(makeSquadEvent({ matchId, matchLabel, type: "yellow", player: athletes[0], minute, text: detail.type?.text || "" }));
+      } else if (detail.redCard) {
+        push(makeSquadEvent({ matchId, matchLabel, type: "red", player: athletes[0], minute, text: detail.type?.text || "" }));
+      }
+    }
+  }
+  // Deduplica interna (stesso evento in keyEvents e details)
+  const seen = new Set();
+  return events.filter((event) => {
+    const dedupeKey = `${event.type}:${normalizeText(event.playerName)}:${event.minute}`;
+    if (seen.has(dedupeKey)) return false;
+    seen.add(dedupeKey);
+    return true;
+  });
+}
+function matchSquadEvents(events, squadPlayers) {
+  const byId = new Map((squadPlayers || []).map((p) => [String(p.id), p]));
+  const byName = new Map((squadPlayers || []).map((p) => [normalizeText(p.name), p]));
+  const matched = [];
+  for (const event of events || []) {
+    const player = (event.playerId && byId.get(String(event.playerId))) ||
+      byName.get(normalizeText(event.playerName));
+    if (player) matched.push({ ...event, playerId: String(player.id), playerName: player.name, team: player.team || "" });
+  }
+  return matched;
+}
+// Baseline: al primo controllo gli eventi già successi vengono registrati
+// come "già visti" (e mostrati in elenco) senza notificare, per non fare
+// spam di gol/cartellini vecchi. Dopo, si notifica solo il nuovo.
+function selectNewEvents(events, seenKeys, prefs, { baseline = false } = {}) {
+  const seen = new Set(seenKeys || []);
+  const enabled = normalizeNotificationPrefs(prefs);
+  const fresh = [];
+  for (const event of events || []) {
+    if (!enabled[event.type]) continue;
+    if (seen.has(event.key)) continue;
+    seen.add(event.key);
+    fresh.push(event);
+  }
+  return { notify: baseline ? [] : fresh, recorded: fresh, seenKeys: [...seen].slice(-500) };
+}
+// Infortuni/indisponibilità: avvisa solo chi DIVENTA indisponibile rispetto
+// alla baseline precedente (primo controllo = baseline, nessun avviso).
+function injuryBaselineDiff(squadPlayers, previousBaseline) {
+  const current = {};
+  for (const player of squadPlayers || []) {
+    current[String(player.id)] = player.unavailable === true;
+  }
+  if (!previousBaseline) return { alerts: [], baseline: current };
+  const alerts = (squadPlayers || [])
+    .filter((player) => player.unavailable && previousBaseline[String(player.id)] === false)
+    .map((player) => ({
+      key: `injury-status:${player.id}:${player.availability?.reason || "out"}`,
+      type: "injury", playerId: String(player.id), playerName: player.name,
+      team: player.team || "", minute: "", matchId: null, matchLabel: "",
+      text: player.availability?.reason || "Segnalato indisponibile dalla fonte infortuni.",
+    }));
+  return { alerts, baseline: current };
+}
+function squadEventTitle(event) {
+  const icons = { goal: "⚽ Gol", assist: "🎯 Assist", yellow: "🟨 Giallo", red: "🟥 Rosso", injury: "🚑 Infortunio" };
+  return `${icons[event.type] || "Avviso"}: ${event.playerName}`;
+}
+function squadEventBody(event) {
+  const bits = [event.minute, event.matchLabel].filter(Boolean).join(" · ");
+  return bits || event.text || EVENT_LABEL[event.type] || "";
+}
+
 /* ---------------- Stato e dati ---------------- */
 const defaultState = () => ({
   teamName: "La mia squadra",
@@ -498,6 +661,7 @@ const defaultState = () => ({
   espnInjuriesCache: null, // {fetchedAt, players:[...]} ultimo elenco ESPN buono
   lastInjuriesSuccessAt: null,
   lastInjuriesError: null,
+  notifications: defaultNotificationsState(),
 });
 let state = defaultState();
 let catalog = { players: [], teams: [], standings: [], fixtures: [], season: null, fetchedAt: null, source: "non caricato", origin: null };
@@ -519,7 +683,7 @@ function loadState() {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      state = { ...defaultState(), ...parsed, rules: normalizeRules(parsed.rules) };
+      state = { ...defaultState(), ...parsed, rules: normalizeRules(parsed.rules), notifications: normalizeNotificationsState(parsed.notifications) };
     }
   } catch (error) {
     console.warn("Dati locali non leggibili", error);
@@ -799,6 +963,7 @@ async function refreshAllData({ manual = false } = {}) {
     saveState();
     await loadCatalog({ forceLive: true });
     await loadAvailability();
+    if (typeof document !== "undefined") checkSquadEvents();
     saveState();
     if (typeof document !== "undefined" && document.getElementById("app")) render();
     if (manual && typeof document !== "undefined") {
@@ -1238,12 +1403,169 @@ function renderTransparency() {
   </section>
   ${installHtml()}`;
 }
+
+/* ---------------- Notifiche eventi rosa (runtime) ---------------- */
+let eventPollTimer = null;
+let eventCheckInFlight = null;
+function notificationPermission() {
+  if (typeof Notification === "undefined") return "unsupported";
+  return Notification.permission; // granted | denied | default
+}
+async function showSystemNotification(event) {
+  if (notificationPermission() !== "granted") return false;
+  const options = { body: squadEventBody(event), tag: event.key, icon: "icons/icon-192.png" };
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration?.();
+    if (registration?.showNotification) { await registration.showNotification(squadEventTitle(event), options); return true; }
+  } catch (error) { console.warn("showNotification SW fallita", error); }
+  try { new Notification(squadEventTitle(event), options); return true; }
+  catch (error) { console.warn("Notification fallita", error); return false; }
+}
+function recordNotificationHistory(events, notified) {
+  const now = new Date().toISOString();
+  const entries = events.map((event) => ({ ...event, at: now, notified }));
+  state.notifications.history = [...entries.reverse(), ...state.notifications.history].slice(0, 50);
+}
+async function fetchTodaySquadEvents(squad) {
+  const teamIds = new Set(squad.map((player) => String(player.teamId || "")).filter(Boolean));
+  const today = new Date();
+  const ymd = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, "0")}${String(today.getDate()).padStart(2, "0")}`;
+  const payload = await fetchJson(`${ESPN_BASE}/scoreboard?dates=${ymd}`, { cache: "no-cache", timeoutMs: 15000 });
+  const matches = (payload.events || []).filter((event) => {
+    const competitors = event.competitions?.[0]?.competitors || [];
+    const involvesSquad = competitors.some((c) => teamIds.has(String(c.team?.id)));
+    const stateName = event.status?.type?.state || "";
+    return involvesSquad && stateName !== "pre"; // in corso o finite oggi
+  });
+  const all = [];
+  for (const match of matches.slice(0, 10)) {
+    const competitors = match.competitions?.[0]?.competitors || [];
+    const label = competitors.map((c) => c.team?.displayName || "").filter(Boolean).join(" – ");
+    let events = parseEspnMatchEvents(match, { matchId: match.id, matchLabel: label });
+    try {
+      const summary = await fetchJson(`${ESPN_BASE}/summary?event=${match.id}`, { cache: "no-cache", timeoutMs: 15000 });
+      const fromSummary = parseEspnMatchEvents(summary, { matchId: match.id, matchLabel: label });
+      if (fromSummary.length) events = fromSummary; // summary ha anche assist/infortunio
+    } catch (error) { console.warn("Summary ESPN non disponibile, uso scoreboard", error); }
+    all.push(...events);
+  }
+  return all;
+}
+async function checkSquadEvents({ manual = false } = {}) {
+  if (eventCheckInFlight) return eventCheckInFlight;
+  eventCheckInFlight = (async () => {
+    const squad = enrichedSquad();
+    const notif = state.notifications;
+    if (!squad.length) {
+      notif.lastCheckAt = new Date().toISOString();
+      notif.lastError = "Rosa vuota: inserisci i tuoi giocatori per ricevere gli avvisi.";
+      saveState();
+      if (manual) toast(notif.lastError);
+      return { notify: [] };
+    }
+    try {
+      const rawEvents = await fetchTodaySquadEvents(squad);
+      const matched = matchSquadEvents(rawEvents, squad);
+      const baseline = !notif.baselineDone;
+      const selected = selectNewEvents(matched, notif.seenKeys, notif.prefs, { baseline });
+      notif.seenKeys = selected.seenKeys;
+      // Infortuni/indisponibilità rispetto alla baseline precedente
+      let injuryAlerts = [];
+      if (notif.prefs.injury) {
+        const diff = injuryBaselineDiff(squad, notif.injuryBaseline);
+        injuryAlerts = baseline ? [] : diff.alerts.filter((a) => !notif.seenKeys.includes(a.key));
+        notif.injuryBaseline = diff.baseline;
+        for (const alert of injuryAlerts) notif.seenKeys.push(alert.key);
+      }
+      const toNotify = [...selected.notify, ...injuryAlerts];
+      const recordedOnly = baseline ? selected.recorded : [];
+      if (recordedOnly.length) recordNotificationHistory(recordedOnly, false);
+      if (toNotify.length) {
+        recordNotificationHistory(toNotify, true);
+        for (const event of toNotify) await showSystemNotification(event);
+        toast(toNotify.length === 1
+          ? `${squadEventTitle(toNotify[0])} ${squadEventBody(toNotify[0])}`
+          : `${toNotify.length} nuovi avvisi sulla tua rosa: apri Notifiche rosa`);
+      }
+      notif.baselineDone = true;
+      notif.lastCheckAt = new Date().toISOString();
+      notif.lastError = null;
+      saveState();
+      if (manual && !toNotify.length) toast("Controllo fatto: nessun nuovo evento per la tua rosa");
+      if (typeof document !== "undefined" && document.getElementById("app") &&
+          (currentSection === "notifications" || toNotify.length)) render();
+      return { notify: toNotify, baseline };
+    } catch (error) {
+      notif.lastCheckAt = new Date().toISOString();
+      notif.lastError = `Controllo eventi non riuscito: ${error.message}`;
+      saveState();
+      if (manual) toast(notif.lastError);
+      if (typeof document !== "undefined" && currentSection === "notifications") render();
+      return { notify: [], error };
+    }
+  })();
+  try { return await eventCheckInFlight; }
+  finally { eventCheckInFlight = null; }
+}
+function scheduleEventPolling() {
+  if (typeof window === "undefined") return;
+  if (eventPollTimer) clearInterval(eventPollTimer);
+  // Controllo ogni 60 secondi mentre l'app è aperta; quando torna visibile
+  // o torna online, controllo immediato (gli eventi nel frattempo arrivano
+  // tutti insieme, senza duplicati grazie alle chiavi salvate).
+  eventPollTimer = setInterval(() => { checkSquadEvents(); }, EVENT_POLL_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") checkSquadEvents();
+  });
+  window.addEventListener("online", () => checkSquadEvents());
+}
+function renderNotifications() {
+  const notif = state.notifications;
+  const permission = notificationPermission();
+  const permissionHtml = permission === "granted"
+    ? `<div class="notice success">Notifiche del telefono <strong>attive</strong>: quando succede qualcosa a un tuo giocatore ricevi anche l'avviso sul telefono, mentre l'app è aperta o in background recente.</div>`
+    : permission === "denied"
+      ? `<div class="notice error">Notifiche del telefono <strong>bloccate</strong>: le hai negate. Per attivarle vai nelle impostazioni del telefono/browser per questo sito e consenti le notifiche. Intanto gli avvisi restano visibili qui nell'app.</div>`
+      : permission === "unsupported"
+        ? `<div class="notice error">Questo browser non supporta le notifiche del telefono. Su iPhone funzionano solo con l'app aggiunta alla schermata Home (iOS recente). Gli avvisi restano comunque visibili qui nell'app.</div>`
+        : `<div class="notice">Tocca il pulsante per ricevere anche le notifiche sul telefono, non solo gli avvisi dentro l'app.</div>
+           <div class="actions"><button class="primary-btn" data-action="enable-notifications" type="button">Attiva notifiche sul telefono</button></div>`;
+  const toggles = EVENT_TYPES.map((type) => `
+    <label><input type="checkbox" data-notif-pref="${type}" ${notif.prefs[type] ? "checked" : ""} style="width:auto">
+    ${EVENT_LABEL[type]}</label>`).join("");
+  const history = notif.history.length ? notif.history.map((entry) => `
+    <article class="player"><div class="player-left"><div class="player-main">
+      <div class="player-name">${escapeHtml(squadEventTitle(entry))}</div>
+      <div class="player-meta">${escapeHtml(squadEventBody(entry))}${entry.team ? ` · ${escapeHtml(entry.team)}` : ""}</div>
+      <div class="player-meta">Avviso del ${fmtDate(entry.at)}${entry.notified ? "" : " · già successo al primo controllo, registrato senza notifica"}</div>
+    </div></div></article>`).join("")
+    : `<p class="muted">Nessun avviso ancora. Quando un tuo giocatore segna, fa assist, prende un cartellino o si fa male, lo trovi qui.</p>`;
+  return `
+    <section class="card">
+      <h2>Avvisi sui tuoi giocatori</h2>
+      <p>Ti avviso quando un giocatore della tua rosa fa <strong>gol</strong>, fa <strong>assist</strong>, prende un <strong>giallo</strong> o un <strong>rosso</strong>, oppure risulta <strong>infortunato/indisponibile</strong>.</p>
+      ${permissionHtml}
+      <h3>Cosa vuoi ricevere</h3>
+      <div class="form-grid">${toggles}</div>
+      <div class="actions">
+        <button class="primary-btn" data-action="check-events-now" type="button">Controlla ora</button>
+      </div>
+      <p class="muted small">Ultimo controllo: <strong>${notif.lastCheckAt ? fmtDate(notif.lastCheckAt) : "mai"}</strong> · Fonte: ESPN (partite di oggi) · Controllo automatico ogni 60 secondi mentre l'app è aperta.
+      ${notif.lastError ? `<br><span class="warn">${escapeHtml(notif.lastError)}</span>` : ""}</p>
+      <div class="notice">Come funziona davvero: senza un server di invio, le notifiche arrivano mentre l'app è aperta o in background recente. Se chiudi l'app per ore o il telefono la ferma, gli avvisi non sono garantiti: al riapertura trovi comunque tutto l'elenco qui sotto, senza duplicati. L'infortunio in partita può non essere segnalato subito dalla fonte: a volte arriva solo con l'aggiornamento infortuni successivo.</div>
+    </section>
+    <section class="card">
+      <h2>Ultimi avvisi</h2>
+      ${history}
+    </section>`;
+}
+
 function render() {
   renderNav();
   const views = {
     home: renderHome, squad: renderSquad, lineup: renderLineup, trade: renderTrade,
     auction: renderAuction, market: renderMarket, availability: renderAvailability,
-    transparency: renderTransparency,
+    transparency: renderTransparency, notifications: renderNotifications,
   };
   $("#app").innerHTML = (views[currentSection] || renderHome)();
   bindDynamic();
@@ -1401,6 +1723,11 @@ function bindDynamic() {
     else { ui.compareA = id; ui.compareB = null; }
     render();
   }));
+  document.querySelectorAll("[data-notif-pref]").forEach((input) => input.addEventListener("change", () => {
+    state.notifications.prefs[input.dataset.notifPref] = input.checked;
+    saveState();
+    toast(input.checked ? "Avviso attivato" : "Avviso disattivato");
+  }));
   const importFile = $("#importFile");
   if (importFile) importFile.addEventListener("change", () => {
     if (importFile.files[0]) importUserData(importFile.files[0]);
@@ -1461,6 +1788,21 @@ function bindDynamic() {
       for (const p of enrichedCatalog()) rows.push([p.id, p.name, p.team, p.role, p.age || "", p.appearances, p.goals, p.assists, p.yellowCards, p.redCards, p.fantamedia ?? "", p.value, p.starterProb, p.unavailable ? "si" : "no"]);
       const csv = rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(";")).join("\n");
       download("fantacalcio-catalogo.csv", csv, "text/csv;charset=utf-8");
+    }
+    if (action === "enable-notifications") {
+      if (typeof Notification === "undefined") {
+        toast("Notifiche non supportate da questo browser: aggiungi l'app alla schermata Home");
+      } else {
+        const result = await Notification.requestPermission();
+        toast(result === "granted" ? "Notifiche attive" : "Notifiche non attivate: controlla le impostazioni del telefono");
+        render();
+        if (result === "granted") checkSquadEvents();
+      }
+    }
+    if (action === "check-events-now") {
+      toast("Controllo eventi in corso…");
+      await checkSquadEvents({ manual: true });
+      render();
     }
     if (action === "install") {
       if (deferredInstallPrompt) {
@@ -1549,7 +1891,8 @@ async function init() {
   render();
   scheduleAutoRefresh();
   registerServiceWorker();
-  refreshAllData();
+  scheduleEventPolling();
+  refreshAllData().then(() => checkSquadEvents());
 }
 if (typeof document !== "undefined") {
   document.addEventListener("DOMContentLoaded", init);
@@ -1560,5 +1903,8 @@ if (typeof module !== "undefined" && module.exports) {
     analyzeTrade, auctionBudget, maxAuctionPrice, availabilityFor,
     parseEspnInjuries, espnInjuriesPayloadRecognized, espnInjuriesFromCatalog, mergeAvailability,
     isAvailabilityStale, AUTO_REFRESH_MS,
+    EVENT_TYPES, EVENT_LABEL, EVENT_POLL_MS, normalizeNotificationPrefs,
+    normalizeNotificationsState, parseEspnMatchEvents, matchSquadEvents,
+    selectNewEvents, injuryBaselineDiff, squadEventTitle, squadEventBody,
   };
 }

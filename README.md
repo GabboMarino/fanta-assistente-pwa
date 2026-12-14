@@ -7,7 +7,7 @@ Ogni utente che apre lo stesso link ha la **propria copia dei dati sul proprio t
 ## Cosa fa
 
 - Menu semplificato a tre trattini ☰, interfaccia italiana mobile-first.
-- Sezioni: Home, La mia squadra, Crea formazione, Analizza scambio, Asta, Mercato e statistiche, Infortunati e probabili, Trasparenza e fonti.
+- Sezioni: Home, La mia squadra, Crea formazione, Notifiche rosa, Analizza scambio, Asta, Mercato e statistiche, Infortunati e probabili, Trasparenza e fonti.
 - Catalogo Serie A 2026-27 caricato a runtime dall'API pubblica ESPN (squadre, rose/statistiche, classifica, calendario), con stagione visibile, fonte e orario di aggiornamento.
 - Se la fetch live fallisce per rete/CORS, l'app mostra errore e orario del tentativo e usa cache locale o lo snapshot incluso in `data/catalog-snapshot.json`, dichiarandolo.
 - Rosa personale: aggiungi/rimuovi giocatori dal catalogo, prezzo pagato, ruolo efficace modificabile secondo la tua lega (es. Chukwueze C anche se il catalogo lo classifica A), crediti totali/rimasti, regole bonus/malus, modificatore difesa, capitano attivo/non attivo e numero massimo di sostituzioni.
@@ -18,6 +18,7 @@ Ogni utente che apre lo stesso link ha la **propria copia dei dati sul proprio t
 - Mercato/statistiche: migliori acquisti stimati, trend in crescita/calo quando esistono almeno due snapshot in giorni diversi (altrimenti “dato non disponibile”), confronto giocatori.
 - **Si aggiorna da sola**: catalogo/statistiche/classifica/calendario e infortuni ESPN a ogni apertura e ogni 6 ore; nuova versione dell'app segnalata con banner “Tocca per aggiornare” (rosa e dati locali intatti). Vedi “Aggiornamento automatico” sotto.
 - Infortunati/probabili: infortuni ESPN automatici + snapshot curato datato in `data/availability.json` per probabili/ballottaggi, con fonti linkate.
+- **Notifiche rosa**: avvisi quando un giocatore della propria rosa fa gol, fa assist, prende giallo/rosso o risulta infortunato/indisponibile. Interruttori per tipo di evento, pulsante per attivare le notifiche del telefono, elenco ultimi avvisi e pulsante “Controlla ora”. Controllo automatico ogni 60 secondi mentre l'app è aperta (partite di oggi da ESPN scoreboard/summary), deduplica persistita e baseline al primo controllo per non notificare eventi vecchi. **Limite vero**: senza server push le notifiche arrivano mentre l'app è aperta o in background recente; a telefono bloccato/app chiusa da ore non sono garantite, ma alla riapertura l'elenco è completo e senza duplicati. L'infortunio in partita può non essere segnalato subito dalla fonte.
 - Trasparenza: fonti, orari, limiti, export catalogo JSON/CSV e dati utente.
 - PWA installabile: `manifest.webmanifest`, icone 192/512 e maskable, service worker network-first per HTML e JSON dati (niente utenti intrappolati su versioni vecchie) e fallback offline con cache dichiarata.
 
