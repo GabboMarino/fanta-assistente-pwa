@@ -6,7 +6,7 @@
    - La nuova versione NON si attiva da sola a sorpresa: l'app mostra
      "Nuova versione disponibile, tocca per aggiornare" e solo al tocco
      invia SKIP_WAITING. Rosa e dati utente in localStorage non sono toccati. */
-const VERSION = "v5";
+const VERSION = "v6";
 const STATIC_CACHE = `fantacalcio-static-${VERSION}`;
 const RUNTIME_CACHE = `fantacalcio-runtime-${VERSION}`;
 const APP_SHELL = [
@@ -104,15 +104,47 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(staleWhileRevalidate(request));
 });
 
+// Push dal server (app chiusa): payload {title, body, tag, url}.
+function parsePushPayload(data) {
+  let parsed = data;
+  if (typeof data === "string") { try { parsed = JSON.parse(data); } catch { parsed = null; } }
+  if (!parsed || typeof parsed !== "object") {
+    return { title: "Avviso rosa", body: typeof data === "string" ? data : "", tag: "fanta-rosa", url: "./" };
+  }
+  return {
+    title: String(parsed.title || "Avviso rosa"),
+    body: String(parsed.body || ""),
+    tag: String(parsed.tag || "fanta-rosa"),
+    url: String(parsed.url || "./"),
+  };
+}
+self.addEventListener("push", (event) => {
+  let raw = null;
+  try { raw = event.data ? event.data.json() : null; }
+  catch { try { raw = event.data.text(); } catch { raw = null; } }
+  const payload = parsePushPayload(raw);
+  event.waitUntil(self.registration.showNotification(payload.title, {
+    body: payload.body,
+    tag: payload.tag,
+    icon: "icons/icon-192.png",
+    badge: "icons/icon-192.png",
+    data: { url: payload.url },
+  }));
+});
+
 // Tocco sulla notifica evento rosa: riporta l'app in primo piano.
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
+  const target = event.notification.data?.url || "./";
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clients) => {
       for (const client of clients) {
-        if ("focus" in client) return client.focus();
+        if ("focus" in client) {
+          try { if (client.navigate) await client.navigate(target); } catch { /* resta dov'è */ }
+          return client.focus();
+        }
       }
-      return self.clients.openWindow("./");
+      return self.clients.openWindow(target);
     })
   );
 });

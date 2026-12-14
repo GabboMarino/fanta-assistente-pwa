@@ -499,6 +499,58 @@ const EVENT_LABEL = {
 };
 const DEFAULT_NOTIFICATION_PREFS = { goal: true, assist: true, yellow: true, red: true, injury: true };
 const EVENT_POLL_MS = 60 * 1000;
+// Server push (Cloudflare Worker) per le notifiche anche ad app chiusa.
+// Al server vanno solo: subscription push, id/nomi/squadre dei giocatori
+// in rosa, preferenze eventi e un id anonimo generato sul telefono.
+// Nessun nome, nessuna email, nessun account.
+const PUSH_SERVER_URL = "https://fanta-notifiche.gabrymary81.workers.dev";
+const VAPID_PUBLIC_KEY = "BPHK1ZH3YRt0vPoKGqeqty7Qr6erEHIXLk7ZK6tBfurqyA-5QzBx3zqb7lpuc89qOCwrAa8dagwyv83DE8uWU18";
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function isValidPushUserId(id) { return /^[A-Za-z0-9_-]{16,80}$/.test(String(id || "")); }
+function ensurePushUserId(existing) {
+  if (isValidPushUserId(existing)) return existing;
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID().replace(/-/g, "");
+  let id = "";
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+  for (let i = 0; i < 32; i++) id += alphabet[Math.floor(Math.random() * alphabet.length)];
+  return id;
+}
+// Contratto server (verificato nel codice del Worker): POST /subscribe
+// {userId, subscription:{endpoint,keys:{p256dh,auth}}, squad:[{id,name,team}], prefs}
+function buildPushSubscribePayload({ userId, subscription, squad, prefs }) {
+  const sub = subscription && typeof subscription.toJSON === "function"
+    ? subscription.toJSON() : subscription;
+  return {
+    userId,
+    subscription: { endpoint: sub?.endpoint, keys: { p256dh: sub?.keys?.p256dh, auth: sub?.keys?.auth } },
+    squad: (squad || []).slice(0, 40).map((player) => ({
+      id: String(player.id), name: String(player.name).slice(0, 80),
+      team: String(player.team || "").slice(0, 60),
+    })),
+    prefs: normalizeNotificationPrefs(prefs),
+  };
+}
+// Payload inviato dal server: {title, body, tag, url}
+function parsePushPayload(data) {
+  let parsed = data;
+  if (typeof data === "string") { try { parsed = JSON.parse(data); } catch { parsed = null; } }
+  if (!parsed || typeof parsed !== "object") {
+    return { title: "Avviso rosa", body: typeof data === "string" ? data : "", tag: "fanta-rosa", url: "./" };
+  }
+  return {
+    title: String(parsed.title || "Avviso rosa"),
+    body: String(parsed.body || ""),
+    tag: String(parsed.tag || "fanta-rosa"),
+    url: String(parsed.url || "./"),
+  };
+}
 function normalizeNotificationPrefs(prefs) {
   const out = { ...DEFAULT_NOTIFICATION_PREFS };
   for (const type of EVENT_TYPES) if (prefs && prefs[type] === false) out[type] = false;
@@ -509,6 +561,8 @@ function defaultNotificationsState() {
     prefs: { ...DEFAULT_NOTIFICATION_PREFS },
     seenKeys: [], history: [], baselineDone: false,
     injuryBaseline: null, lastCheckAt: null, lastError: null,
+    pushUserId: null, pushEnabled: false, pushStatus: "off",
+    pushLastSyncAt: null, pushLastError: null,
   };
 }
 function normalizeNotificationsState(raw) {
@@ -522,6 +576,11 @@ function normalizeNotificationsState(raw) {
     injuryBaseline: raw.injuryBaseline && typeof raw.injuryBaseline === "object" ? raw.injuryBaseline : null,
     lastCheckAt: raw.lastCheckAt || null,
     lastError: raw.lastError || null,
+    pushUserId: isValidPushUserId(raw.pushUserId) ? raw.pushUserId : null,
+    pushEnabled: raw.pushEnabled === true,
+    pushStatus: ["off", "active", "error"].includes(raw.pushStatus) ? raw.pushStatus : "off",
+    pushLastSyncAt: raw.pushLastSyncAt || null,
+    pushLastError: raw.pushLastError || null,
   };
 }
 function eventAthlete(participant) {
@@ -1391,7 +1450,7 @@ function renderTransparency() {
       <li>La porta inviolata non è nel feed ESPN: per i portieri l'app usa una stima prudente da gol subiti e parate.</li>
       <li>Gli infortuni ESPN si aggiornano automaticamente (endpoint diretto, file pubblicato da GitHub Actions o cache locale, in quest'ordine, con origine e orario dichiarati). Probabili formazioni e ballottaggi restano uno snapshot curato datato in <code>data/availability.json</code>, aggiornato dal manutentore a ogni giornata perché non esiste una fonte API pubblica affidabile.</li>
       <li>L'app si aggiorna a ogni apertura e ogni 6 ore mentre resta aperta. Se sei offline o ESPN non risponde, usa gli ultimi dati buoni in cache e lo dichiara con data e ora.</li>
-      <li>Nessun account e nessun server: rosa, crediti e regole stanno in localStorage sul telefono di ciascun utente. Se cancella i dati del browser, deve reimportare il JSON esportato.</li>
+      <li>Nessun account: rosa, crediti e regole stanno in localStorage sul telefono di ciascun utente. Se cancella i dati del browser, deve reimportare il JSON esportato. Solo se attiva le notifiche ad app chiusa, al piccolo server push vanno la subscription del telefono, id/nomi/squadre dei giocatori in rosa e le preferenze eventi, con un id anonimo: nessun nome e nessuna email.</li>
       <li>Se la fetch ESPN fallisce per rete/CORS, l'app mostra errore e orario del tentativo e usa cache locale o snapshot incluso, dichiarandolo.</li>
     </ul>
     <h3>Esportazioni</h3>
@@ -1519,17 +1578,127 @@ function scheduleEventPolling() {
   });
   window.addEventListener("online", () => checkSquadEvents());
 }
+/* ---- Push ad app chiusa: iscrizione al server ---- */
+let pushSyncTimer = null;
+let pushSyncInFlight = null;
+async function pushServerPost(path, payload) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
+  try {
+    const response = await fetch(`${PUSH_SERVER_URL}${path}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload), signal: controller?.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok !== true) throw new Error(data.error || `server push: risposta ${response.status}`);
+    return data;
+  } finally { if (timer) clearTimeout(timer); }
+}
+async function getPushSubscription(createIfMissing) {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+    throw new Error("notifiche push non supportate da questo browser (su iPhone serve l'app in schermata Home)");
+  }
+  const registration = await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription && createIfMissing) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY),
+    });
+  }
+  return subscription;
+}
+async function syncPushSubscription({ createIfMissing = false } = {}) {
+  if (pushSyncInFlight) return pushSyncInFlight;
+  pushSyncInFlight = (async () => {
+    const notif = state.notifications;
+    try {
+      if (notificationPermission() !== "granted") throw new Error("permesso notifiche non concesso");
+      const subscription = await getPushSubscription(createIfMissing);
+      if (!subscription) throw new Error("nessuna iscrizione push su questo telefono");
+      notif.pushUserId = ensurePushUserId(notif.pushUserId);
+      await pushServerPost("/subscribe", buildPushSubscribePayload({
+        userId: notif.pushUserId, subscription,
+        squad: enrichedSquad(), prefs: notif.prefs,
+      }));
+      notif.pushEnabled = true;
+      notif.pushStatus = "active";
+      notif.pushLastSyncAt = new Date().toISOString();
+      notif.pushLastError = null;
+      saveState();
+      return true;
+    } catch (error) {
+      notif.pushStatus = "error";
+      notif.pushLastError = error.message;
+      saveState();
+      console.warn("Sincronizzazione push fallita", error);
+      return false;
+    } finally {
+      if (typeof document !== "undefined" && currentSection === "notifications") render();
+    }
+  })();
+  try { return await pushSyncInFlight; }
+  finally { pushSyncInFlight = null; }
+}
+// Rosa o preferenze cambiate: re-invia al server (con piccola attesa per
+// raggruppare modifiche ravvicinate), solo se le push sono attive.
+function schedulePushSync() {
+  if (!state.notifications.pushEnabled) return;
+  if (pushSyncTimer) clearTimeout(pushSyncTimer);
+  pushSyncTimer = setTimeout(() => { syncPushSubscription(); }, 800);
+}
+async function enablePushNotifications() {
+  if (typeof Notification === "undefined") {
+    toast("Notifiche non supportate da questo browser: aggiungi l'app alla schermata Home");
+    return;
+  }
+  const result = await Notification.requestPermission();
+  if (result !== "granted") {
+    toast("Notifiche non attivate: controlla le impostazioni del telefono");
+    render();
+    return;
+  }
+  toast("Attivazione notifiche ad app chiusa…");
+  const ok = await syncPushSubscription({ createIfMissing: true });
+  toast(ok ? "Notifiche ad app chiusa: attive" :
+    "Permesso concesso, ma server non raggiungibile: per ora avvisi solo ad app aperta, riprova tra poco");
+  render();
+  checkSquadEvents();
+}
+async function disablePushNotifications() {
+  const notif = state.notifications;
+  try {
+    if (isValidPushUserId(notif.pushUserId)) {
+      await pushServerPost("/unsubscribe", { userId: notif.pushUserId });
+    }
+  } catch (error) { console.warn("Disiscrizione server fallita", error); }
+  try {
+    const subscription = await getPushSubscription(false);
+    if (subscription) await subscription.unsubscribe();
+  } catch (error) { console.warn("Disiscrizione telefono fallita", error); }
+  notif.pushEnabled = false;
+  notif.pushStatus = "off";
+  notif.pushLastError = null;
+  saveState();
+  toast("Notifiche ad app chiusa disattivate");
+  render();
+}
 function renderNotifications() {
   const notif = state.notifications;
   const permission = notificationPermission();
-  const permissionHtml = permission === "granted"
-    ? `<div class="notice success">Notifiche del telefono <strong>attive</strong>: quando succede qualcosa a un tuo giocatore ricevi anche l'avviso sul telefono, mentre l'app è aperta o in background recente.</div>`
+  const pushActive = permission === "granted" && notif.pushEnabled && notif.pushStatus === "active";
+  const permissionHtml = pushActive
+    ? `<div class="notice success"><strong>Notifiche ad app chiusa: attive.</strong> Anche con l'app chiusa e il telefono bloccato ricevi l'avviso quando un tuo giocatore fa gol, assist, prende un cartellino o si fa male.${notif.pushLastSyncAt ? ` Ultima sincronizzazione col server: ${fmtDate(notif.pushLastSyncAt)}.` : ""}</div>
+       <div class="actions"><button class="secondary-btn" data-action="disable-notifications" type="button">Disattiva notifiche ad app chiusa</button></div>`
     : permission === "denied"
       ? `<div class="notice error">Notifiche del telefono <strong>bloccate</strong>: le hai negate. Per attivarle vai nelle impostazioni del telefono/browser per questo sito e consenti le notifiche. Intanto gli avvisi restano visibili qui nell'app.</div>`
       : permission === "unsupported"
-        ? `<div class="notice error">Questo browser non supporta le notifiche del telefono. Su iPhone funzionano solo con l'app aggiunta alla schermata Home (iOS recente). Gli avvisi restano comunque visibili qui nell'app.</div>`
-        : `<div class="notice">Tocca il pulsante per ricevere anche le notifiche sul telefono, non solo gli avvisi dentro l'app.</div>
-           <div class="actions"><button class="primary-btn" data-action="enable-notifications" type="button">Attiva notifiche sul telefono</button></div>`;
+        ? `<div class="notice error">Questo browser non supporta le notifiche del telefono. Su iPhone funzionano solo con l'app aggiunta alla schermata Home (iOS recente); su Android installa l'app da Chrome. Gli avvisi restano comunque visibili qui nell'app.</div>`
+        : permission === "granted"
+          ? `<div class="notice error">Permesso notifiche concesso, ma le notifiche ad app chiusa <strong>non sono ancora attive</strong>${notif.pushLastError ? `: ${escapeHtml(notif.pushLastError)}` : ""}. Per ora gli avvisi valgono solo mentre l'app è aperta: tocca Riprova.</div>
+             <div class="actions"><button class="primary-btn" data-action="enable-notifications" type="button">Riprova ad attivare</button></div>`
+          : `<div class="notice">Tocca il pulsante per ricevere le notifiche sul telefono <strong>anche ad app chiusa</strong>, non solo gli avvisi dentro l'app.</div>
+             <div class="actions"><button class="primary-btn" data-action="enable-notifications" type="button">Attiva notifiche sul telefono</button></div>`;
   const toggles = EVENT_TYPES.map((type) => `
     <label><input type="checkbox" data-notif-pref="${type}" ${notif.prefs[type] ? "checked" : ""} style="width:auto">
     ${EVENT_LABEL[type]}</label>`).join("");
@@ -1552,7 +1721,11 @@ function renderNotifications() {
       </div>
       <p class="muted small">Ultimo controllo: <strong>${notif.lastCheckAt ? fmtDate(notif.lastCheckAt) : "mai"}</strong> · Fonte: ESPN (partite di oggi) · Controllo automatico ogni 60 secondi mentre l'app è aperta.
       ${notif.lastError ? `<br><span class="warn">${escapeHtml(notif.lastError)}</span>` : ""}</p>
-      <div class="notice">Come funziona davvero: senza un server di invio, le notifiche arrivano mentre l'app è aperta o in background recente. Se chiudi l'app per ore o il telefono la ferma, gli avvisi non sono garantiti: al riapertura trovi comunque tutto l'elenco qui sotto, senza duplicati. L'infortunio in partita può non essere segnalato subito dalla fonte: a volte arriva solo con l'aggiornamento infortuni successivo.</div>
+      <div class="notice">Come funziona davvero: ${pushActive
+        ? "un piccolo server controlla le partite e ti manda la notifica anche ad app chiusa e telefono bloccato. Dentro l'app resta comunque l'elenco completo degli avvisi, senza duplicati."
+        : "finché le notifiche ad app chiusa non risultano attive qui sopra, gli avvisi arrivano mentre l'app è aperta o in background recente; alla riapertura trovi comunque tutto l'elenco qui sotto, senza duplicati."}
+      L'infortunio in partita può non essere segnalato subito dalla fonte ESPN: a volte arriva solo con l'aggiornamento infortuni successivo.
+      <br>Privacy: al server delle notifiche vanno solo l'iscrizione push di questo telefono, gli id/nomi/squadre dei giocatori della tua rosa e le tue preferenze qui sopra, con un id anonimo generato sul telefono. Nessun nome, nessuna email, nessun account. Con “Disattiva” l'iscrizione viene cancellata dal server e dal telefono.</div>
     </section>
     <section class="card">
       <h2>Ultimi avvisi</h2>
@@ -1617,7 +1790,7 @@ async function loadExampleSquad() {
     state.creditsTotal = example.creditsTotal;
     state.rules = normalizeRules(example.rules);
     state.squad = squad;
-    saveState();
+    saveState(); schedulePushSync();
     toast(`Rosa di esempio caricata: ${squad.length} giocatori${missing.length ? `, non trovati: ${missing.join(", ")}` : ""}`);
     render();
   } catch (error) {
@@ -1643,7 +1816,7 @@ async function importUserData(file) {
     state.creditsTotal = Number(payload.creditsTotal) || state.creditsTotal;
     state.rules = normalizeRules(payload.rules);
     state.squad = squad;
-    saveState();
+    saveState(); schedulePushSync();
     toast(`Importati ${squad.length} giocatori${missing.length ? `, non trovati: ${missing.join(", ")}` : ""}`);
     render();
   } catch (error) {
@@ -1678,14 +1851,14 @@ function bindDynamic() {
     const paid = Number(document.getElementById(`paid-${id}`)?.value) || 0;
     if (!state.squad.some((entry) => String(entry.playerId) === String(id))) {
       state.squad.push({ playerId: id, paid, roleOverride: "" });
-      saveState();
+      saveState(); schedulePushSync();
       toast("Giocatore aggiunto alla rosa");
       render();
     }
   }));
   document.querySelectorAll("[data-remove-squad]").forEach((button) => button.addEventListener("click", () => {
     state.squad = state.squad.filter((entry) => String(entry.playerId) !== String(button.dataset.removeSquad));
-    saveState(); render();
+    saveState(); schedulePushSync(); render();
   }));
   document.querySelectorAll("[data-paid]").forEach((input) => input.addEventListener("change", () => {
     const entry = state.squad.find((item) => String(item.playerId) === String(input.dataset.paid));
@@ -1725,7 +1898,7 @@ function bindDynamic() {
   }));
   document.querySelectorAll("[data-notif-pref]").forEach((input) => input.addEventListener("change", () => {
     state.notifications.prefs[input.dataset.notifPref] = input.checked;
-    saveState();
+    saveState(); schedulePushSync();
     toast(input.checked ? "Avviso attivato" : "Avviso disattivato");
   }));
   const importFile = $("#importFile");
@@ -1737,7 +1910,7 @@ function bindDynamic() {
     if (action === "load-example") await loadExampleSquad();
     if (action === "export-user") exportUserData();
     if (action === "clear-squad" && confirm("Svuotare la rosa salvata su questo telefono?")) {
-      state.squad = []; saveState(); render();
+      state.squad = []; saveState(); schedulePushSync(); render();
     }
     if (action === "save-settings") {
       state.teamName = $("#teamName").value.trim() || "La mia squadra";
@@ -1789,16 +1962,8 @@ function bindDynamic() {
       const csv = rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(";")).join("\n");
       download("fantacalcio-catalogo.csv", csv, "text/csv;charset=utf-8");
     }
-    if (action === "enable-notifications") {
-      if (typeof Notification === "undefined") {
-        toast("Notifiche non supportate da questo browser: aggiungi l'app alla schermata Home");
-      } else {
-        const result = await Notification.requestPermission();
-        toast(result === "granted" ? "Notifiche attive" : "Notifiche non attivate: controlla le impostazioni del telefono");
-        render();
-        if (result === "granted") checkSquadEvents();
-      }
-    }
+    if (action === "enable-notifications") await enablePushNotifications();
+    if (action === "disable-notifications") await disablePushNotifications();
     if (action === "check-events-now") {
       toast("Controllo eventi in corso…");
       await checkSquadEvents({ manual: true });
@@ -1890,9 +2055,14 @@ async function init() {
   await loadAvailability();
   render();
   scheduleAutoRefresh();
-  registerServiceWorker();
+  await registerServiceWorker();
   scheduleEventPolling();
-  refreshAllData().then(() => checkSquadEvents());
+  // Se le push erano attive, re-invia iscrizione+rosa al server a ogni
+  // apertura: copre iscrizioni scadute e rosa cambiata su un altro giro.
+  if (state.notifications.pushEnabled && notificationPermission() === "granted") {
+    syncPushSubscription({ createIfMissing: true });
+  }
+  refreshAllData().then(() => { checkSquadEvents(); schedulePushSync(); });
 }
 if (typeof document !== "undefined") {
   document.addEventListener("DOMContentLoaded", init);
@@ -1906,5 +2076,7 @@ if (typeof module !== "undefined" && module.exports) {
     EVENT_TYPES, EVENT_LABEL, EVENT_POLL_MS, normalizeNotificationPrefs,
     normalizeNotificationsState, parseEspnMatchEvents, matchSquadEvents,
     selectNewEvents, injuryBaselineDiff, squadEventTitle, squadEventBody,
+    PUSH_SERVER_URL, VAPID_PUBLIC_KEY, urlBase64ToUint8Array, isValidPushUserId,
+    ensurePushUserId, buildPushSubscribePayload, parsePushPayload,
   };
 }
