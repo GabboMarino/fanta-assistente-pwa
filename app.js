@@ -27,7 +27,19 @@ const MODULES = [
 const DEFAULT_RULES = {
   bonusGol: 3, bonusAssist: 1, malusAmmonizione: -0.5, malusEspulsione: -1,
   bonusPortaInviolata: 1, malusGolSubito: -1, modificatoreDifesa: true,
+  capitanoAttivo: true, sostituzioni: 5,
 };
+// Normalizza le regole salvate/importate: i dati vecchi in localStorage non
+// hanno capitanoAttivo/sostituzioni e ricevono i default senza perdere
+// rosa o regole esistenti; valori strani vengono riportati in un range sano.
+function normalizeRules(rules) {
+  const merged = { ...DEFAULT_RULES, ...(rules || {}) };
+  merged.modificatoreDifesa = merged.modificatoreDifesa !== false;
+  merged.capitanoAttivo = merged.capitanoAttivo !== false;
+  const subs = Number(merged.sostituzioni);
+  merged.sostituzioni = Number.isFinite(subs) ? clamp(Math.round(subs), 0, 11) : DEFAULT_RULES.sostituzioni;
+  return merged;
+}
 const SECTIONS = [
   { group: "Principale", id: "home", label: "Home" },
   { group: "La mia squadra", id: "squad", label: "La mia squadra" },
@@ -277,7 +289,7 @@ function nextFixtureFor(player, fixtures, now = new Date()) {
     .sort((a, b) => new Date(a.date) - new Date(b.date))[0] || null;
 }
 function computePlayer(player, context = {}) {
-  const rules = { ...DEFAULT_RULES, ...(context.rules || {}) };
+  const rules = normalizeRules(context.rules);
   const appearances = Number(player.appearances) || 0;
   const goals = Number(player.goals) || 0;
   const assists = Number(player.assists) || 0;
@@ -352,7 +364,8 @@ function computePlayer(player, context = {}) {
 function enrichPlayers(players, context) {
   return (players || []).map((player) => computePlayer(player, context));
 }
-function lineupForModule(squad, module) {
+function lineupForModule(squad, module, rulesInput) {
+  const rules = normalizeRules(rulesInput);
   const available = squad.filter((player) => !player.unavailable && player.starterProb > 0);
   const byRole = {};
   for (const role of ROLE_ORDER) {
@@ -369,28 +382,46 @@ function lineupForModule(squad, module) {
   }
   const starterIds = new Set(starters.map((player) => player.id));
   const rest = available.filter((player) => !starterIds.has(player.id));
-  // Panchina protetta: portiere, coperture difensive affidabili, centrocampo, attacco.
-  // I dubbi restano dietro alle coperture più sicure dello stesso reparto.
+  // Panchina protetta coerente con le sostituzioni consentite: la panchina
+  // resta di almeno 7 riserve (di più se la lega consente più subentri), ma
+  // l'ordine mette subito la copertura di ogni ruolo — portiere, poi a
+  // rotazione difesa/centrocampo/attacco con i profili più sicuri — così le
+  // prime posizioni, quelle che possono davvero subentrare entro il massimo
+  // di sostituzioni, coprono tutti i reparti. I dubbi restano dietro alle
+  // coperture più sicure dello stesso reparto.
+  const benchSize = Math.max(7, rules.sostituzioni);
   const benchOrder = [];
-  const take = (role, count) => {
-    const candidates = rest
+  const take = (role) => {
+    const candidate = rest
       .filter((player) => (player.effectiveRole || player.role) === role && !benchOrder.includes(player))
-      .sort((a, b) => b.starterProb - a.starterProb || b.score - a.score);
-    benchOrder.push(...candidates.slice(0, count));
+      .sort((a, b) => b.starterProb - a.starterProb || b.score - a.score)[0];
+    if (candidate) benchOrder.push(candidate);
+    return Boolean(candidate);
   };
-  take("P", 1); take("D", 3); take("C", 1); take("A", 2);
-  if (benchOrder.length < 7) {
-    for (const player of rest.sort((a, b) => b.score - a.score)) {
-      if (benchOrder.length >= 7) break;
+  take("P");
+  let progressed = true;
+  while (benchOrder.length < benchSize && progressed) {
+    progressed = false;
+    for (const role of ["D", "C", "A"]) {
+      if (benchOrder.length >= benchSize) break;
+      if (take(role)) progressed = true;
+    }
+  }
+  if (benchOrder.length < benchSize) {
+    for (const player of [...rest].sort((a, b) => b.score - a.score)) {
+      if (benchOrder.length >= benchSize) break;
       if (!benchOrder.includes(player)) benchOrder.push(player);
     }
   }
   const total = round(starters.reduce((sum, player) => sum + player.predictedNext, 0));
-  const captain = [...starters].sort((a, b) => b.predictedNext - a.predictedNext || b.fantamedia - a.fantamedia)[0] || null;
-  return { module: module.name, starters, bench: benchOrder.slice(0, 7), captain, total, missing };
+  const captain = rules.capitanoAttivo
+    ? [...starters].sort((a, b) => b.predictedNext - a.predictedNext || b.fantamedia - a.fantamedia)[0] || null
+    : null;
+  return { module: module.name, starters, bench: benchOrder.slice(0, benchSize), captain, total, missing, sostituzioni: rules.sostituzioni, capitanoAttivo: rules.capitanoAttivo };
 }
-function bestLineup(squad) {
-  const options = MODULES.map((module) => lineupForModule(squad, module))
+function bestLineup(squad, rulesInput) {
+  const rules = normalizeRules(rulesInput);
+  const options = MODULES.map((module) => lineupForModule(squad, module, rules))
     .sort((a, b) => (a.missing.length - b.missing.length) || b.total - a.total);
   return { best: options[0], alternatives: options };
 }
@@ -486,7 +517,10 @@ const ui = {
 function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) state = { ...defaultState(), ...JSON.parse(raw), rules: { ...DEFAULT_RULES, ...(JSON.parse(raw).rules || {}) } };
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      state = { ...defaultState(), ...parsed, rules: normalizeRules(parsed.rules) };
+    }
   } catch (error) {
     console.warn("Dati locali non leggibili", error);
   }
@@ -905,7 +939,7 @@ function renderHome() {
     <section class="card">
       <h2>Accessi rapidi</h2>
       <div class="quick">
-        <button data-go="lineup" type="button">Crea formazione<span>Modulo, titolari, panchina e capitano</span></button>
+        <button data-go="lineup" type="button">Crea formazione<span>${state.rules.capitanoAttivo ? "Modulo, titolari, panchina e capitano" : "Modulo, titolari e panchina protetta"}</span></button>
         <button data-go="trade" type="button">Analizza scambio<span>Voto, verdetto e motivazione</span></button>
         <button data-go="auction" type="button">Asta<span>Budget, prezzo massimo e offerte</span></button>
         <button data-go="market" type="button">Mercato<span>Migliori acquisti e confronti</span></button>
@@ -955,9 +989,11 @@ function renderSquad() {
           <div><label>Malus espulsione</label><input id="rule-malusEspulsione" type="number" step="0.5" value="${r.malusEspulsione}"></div>
           <div><label>Bonus porta inviolata</label><input id="rule-bonusPortaInviolata" type="number" step="0.5" value="${r.bonusPortaInviolata}"></div>
           <div><label>Malus gol subito</label><input id="rule-malusGolSubito" type="number" step="0.5" value="${r.malusGolSubito}"></div>
+          <div><label for="rule-sostituzioni">Sostituzioni (massimo subentri)</label><input id="rule-sostituzioni" type="number" min="0" max="11" step="1" value="${r.sostituzioni}"></div>
         </div>
         <label><input id="rule-modificatoreDifesa" type="checkbox" ${r.modificatoreDifesa ? "checked" : ""} style="width:auto"> Modificatore difesa attivo</label>
-        <p class="muted small">Le regole ricalcolano fantamedia stimata e formazione. Il modificatore è registrato e mostrato; il suo punteggio esatto dipende dalla tabella della tua lega, non inclusa nel feed ESPN.</p>
+        <label><input id="rule-capitanoAttivo" type="checkbox" ${r.capitanoAttivo ? "checked" : ""} style="width:auto"> Capitano attivo</label>
+        <p class="muted small">Le regole ricalcolano fantamedia stimata e formazione. Il modificatore è registrato e mostrato; il suo punteggio esatto dipende dalla tabella della tua lega, non inclusa nel feed ESPN. Se il capitano non è attivo nella tua lega, togli la spunta: la formazione non mostrerà nessun capitano. Le sostituzioni indicano quante riserve possono subentrare al massimo e ordinano la panchina protetta di conseguenza.</p>
       </details>
       <div class="actions">
         <button class="primary-btn" data-action="save-settings" type="button">Salva squadra e regole</button>
@@ -990,7 +1026,7 @@ function renderLineup() {
       <div class="actions"><button class="primary-btn" data-go="squad" type="button">Vai alla mia squadra</button>
       <button class="secondary-btn" data-action="load-example" type="button">Carica rosa di esempio</button></div></section>`;
   }
-  const { best, alternatives } = bestLineup(squad);
+  const { best, alternatives } = bestLineup(squad, state.rules);
   const excluded = squad.filter((player) => player.unavailable);
   const groupedStarters = ROLE_ORDER.map((role) => {
     const players = best.starters.filter((p) => p.effectiveRole === role);
@@ -1003,17 +1039,18 @@ function renderLineup() {
       <div class="grid">
         <div class="stat"><span class="muted">Modulo consigliato</span><strong>${best.module}</strong></div>
         <div class="stat"><span class="muted">Rendimento atteso stimato</span><strong>${fmt(best.total, 1)}</strong></div>
-        <div class="stat"><span class="muted">Capitano</span><strong style="font-size:1.15rem">${best.captain ? escapeHtml(best.captain.name) : "n.d."}</strong></div>
+        ${state.rules.capitanoAttivo ? `<div class="stat"><span class="muted">Capitano</span><strong style="font-size:1.15rem">${best.captain ? escapeHtml(best.captain.name) : "n.d."}</strong></div>` : ""}
+        <div class="stat"><span class="muted">Sostituzioni max</span><strong>${state.rules.sostituzioni}</strong></div>
       </div>
       ${best.missing.length ? `<div class="notice error"><strong>Rosa incompleta per questo modulo:</strong> ${best.missing.join("; ")}.</div>` : ""}
       ${excluded.length ? `<div class="notice error"><strong>Esclusi perché indisponibili:</strong> ${excluded.map((p) => `${escapeHtml(p.name)} (${escapeHtml(p.availability.reason)})`).join("; ")}.</div>` : ""}
-      <p>Il calcolo esclude gli indisponibili, penalizza dubbi e ballottaggi con la loro probabilità di titolarità, considera fantamedia stimata, prossima avversaria e ruolo efficace nella tua lega. ${state.rules.modificatoreDifesa ? "Modificatore difesa segnalato attivo nelle tue regole: valuta la solidità dei difensori scelti." : "Modificatore difesa non attivo nelle tue regole."}</p>
+      <p>Il calcolo esclude gli indisponibili, penalizza dubbi e ballottaggi con la loro probabilità di titolarità, considera fantamedia stimata, prossima avversaria e ruolo efficace nella tua lega. ${state.rules.modificatoreDifesa ? "Modificatore difesa segnalato attivo nelle tue regole: valuta la solidità dei difensori scelti." : "Modificatore difesa non attivo nelle tue regole."} ${state.rules.capitanoAttivo ? "Capitano attivo nelle tue regole." : "Niente capitano nelle tue regole."} Possono subentrare al massimo ${state.rules.sostituzioni} riserve.</p>
     </section>
     <section class="pitch"><h2>Titolari ${best.module}</h2>${groupedStarters}</section>
     <section class="card">
-      <h2>Panchina protetta (ordine consigliato)</h2>
+      <h2>Panchina protetta (ordine consigliato, massimo ${state.rules.sostituzioni} subentri)</h2>
       ${best.bench.length ? best.bench.map((player, index) => playerCard(player, `<span class="badge info">${index + 1}ª riserva</span>`)).join("") : `<p class="muted">Nessuna riserva disponibile.</p>`}
-      <p class="muted small">Ordine costruito per coprire prima porta e difesa con i profili più sicuri, poi centrocampo e attacco. Adattalo agli slot panchina della tua lega.</p>
+      <p class="muted small">Ordine costruito per coprire subito ogni ruolo con i profili più sicuri — porta, difesa, centrocampo, attacco — così le prime riserve sono quelle che possono subentrare entro il massimo di ${state.rules.sostituzioni} sostituzioni della tua lega. Le riserve oltre possono entrare solo se restano subentri disponibili e il ruolo è compatibile.</p>
     </section>
     <section class="card">
       <h2>Moduli alternativi</h2>
@@ -1256,7 +1293,7 @@ async function loadExampleSquad() {
     if (!squad.length) throw new Error("catalogo non caricato o giocatori di esempio non trovati");
     state.teamName = example.teamName;
     state.creditsTotal = example.creditsTotal;
-    state.rules = { ...DEFAULT_RULES, ...example.rules };
+    state.rules = normalizeRules(example.rules);
     state.squad = squad;
     saveState();
     toast(`Rosa di esempio caricata: ${squad.length} giocatori${missing.length ? `, non trovati: ${missing.join(", ")}` : ""}`);
@@ -1282,7 +1319,7 @@ async function importUserData(file) {
     if (!squad.length) throw new Error("nessun giocatore riconosciuto nel file");
     state.teamName = payload.teamName || state.teamName;
     state.creditsTotal = Number(payload.creditsTotal) || state.creditsTotal;
-    state.rules = { ...DEFAULT_RULES, ...(payload.rules || {}) };
+    state.rules = normalizeRules(payload.rules);
     state.squad = squad;
     saveState();
     toast(`Importati ${squad.length} giocatori${missing.length ? `, non trovati: ${missing.join(", ")}` : ""}`);
@@ -1384,6 +1421,11 @@ function bindDynamic() {
       }
       const modifier = document.getElementById("rule-modificatoreDifesa");
       if (modifier) state.rules.modificatoreDifesa = modifier.checked;
+      const captainRule = document.getElementById("rule-capitanoAttivo");
+      if (captainRule) state.rules.capitanoAttivo = captainRule.checked;
+      const subsRule = document.getElementById("rule-sostituzioni");
+      if (subsRule) state.rules.sostituzioni = subsRule.value;
+      state.rules = normalizeRules(state.rules);
       saveState(); toast("Squadra e regole salvate"); render();
     }
     if (action === "analyze-trade") {
@@ -1514,7 +1556,7 @@ if (typeof document !== "undefined") {
 }
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    normalizeText, searchPlayers, computePlayer, enrichPlayers, bestLineup,
+    normalizeText, searchPlayers, computePlayer, enrichPlayers, bestLineup, normalizeRules, DEFAULT_RULES,
     analyzeTrade, auctionBudget, maxAuctionPrice, availabilityFor,
     parseEspnInjuries, espnInjuriesPayloadRecognized, espnInjuriesFromCatalog, mergeAvailability,
     isAvailabilityStale, AUTO_REFRESH_MS,

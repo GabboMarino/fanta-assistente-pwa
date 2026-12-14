@@ -10,7 +10,7 @@ Ogni utente che apre lo stesso link ha la **propria copia dei dati sul proprio t
 - Sezioni: Home, La mia squadra, Crea formazione, Analizza scambio, Asta, Mercato e statistiche, Infortunati e probabili, Trasparenza e fonti.
 - Catalogo Serie A 2026-27 caricato a runtime dall'API pubblica ESPN (squadre, rose/statistiche, classifica, calendario), con stagione visibile, fonte e orario di aggiornamento.
 - Se la fetch live fallisce per rete/CORS, l'app mostra errore e orario del tentativo e usa cache locale o lo snapshot incluso in `data/catalog-snapshot.json`, dichiarandolo.
-- Rosa personale: aggiungi/rimuovi giocatori dal catalogo, prezzo pagato, ruolo efficace modificabile secondo la tua lega (es. Chukwueze C anche se il catalogo lo classifica A), crediti totali/rimasti, regole bonus/malus e modificatore difesa.
+- Rosa personale: aggiungi/rimuovi giocatori dal catalogo, prezzo pagato, ruolo efficace modificabile secondo la tua lega (es. Chukwueze C anche se il catalogo lo classifica A), crediti totali/rimasti, regole bonus/malus, modificatore difesa, capitano attivo/non attivo e numero massimo di sostituzioni.
 - Rosa vuota all'avvio, con pulsante opzionale **Carica rosa di esempio** (US TICCHIU, modificabile) e import/export JSON dei propri dati.
 - Formazione intelligente: moduli standard, titolari, panchina protetta, capitano, indisponibili esclusi, dubbi/ballottaggi penalizzati, moduli alternativi.
 - Analizza scambio: selettori DAI dalla propria rosa e RICEVI dal catalogo, ricerca senza accenti, più giocatori per lato, voto 1-10, verdetto e motivazione con valore futuro.
@@ -42,7 +42,7 @@ python3 -m py_compile scripts/update-snapshot.py
 python3 tests/test_update_snapshot.py
 ```
 
-Lo smoke test verifica manifest/icone, snapshot catalogo, rosa di esempio da 25 giocatori e 999 crediti, ricerca senza accenti, ruolo efficace di Chukwueze, formazione con 11 titolari ed esclusione dei cinque indisponibili noti, capitano disponibile, analisi scambio, budget asta, parser infortuni ESPN, merge con precedenza allo snapshot curato, esclusione in formazione di un indisponibile aggiunto da ESPN, workflow GitHub Actions e service worker. I test Python verificano parser infortuni, validazione catalogo e scrittura solo-se-cambiato, senza rete.
+Lo smoke test verifica manifest/icone, snapshot catalogo, rosa di esempio da 25 giocatori e 999 crediti, ricerca senza accenti, ruolo efficace di Chukwueze, formazione con 11 titolari ed esclusione dei cinque indisponibili noti, capitano disponibile solo con regola attiva e assente con capitano disattivato, sostituzioni dichiarate e copertura panchina, analisi scambio, budget asta, parser infortuni ESPN, merge con precedenza allo snapshot curato, esclusione in formazione di un indisponibile aggiunto da ESPN, workflow GitHub Actions e service worker. I test Python verificano parser infortuni, validazione catalogo e scrittura solo-se-cambiato, senza rete.
 
 ## Pubblicazione e link da condividere
 

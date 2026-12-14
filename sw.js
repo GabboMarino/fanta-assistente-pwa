@@ -6,7 +6,7 @@
    - La nuova versione NON si attiva da sola a sorpresa: l'app mostra
      "Nuova versione disponibile, tocca per aggiornare" e solo al tocco
      invia SKIP_WAITING. Rosa e dati utente in localStorage non sono toccati. */
-const VERSION = "v3";
+const VERSION = "v4";
 const STATIC_CACHE = `fantacalcio-static-${VERSION}`;
 const RUNTIME_CACHE = `fantacalcio-runtime-${VERSION}`;
 const APP_SHELL = [
